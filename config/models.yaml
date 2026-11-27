@@ -1,0 +1,42 @@
+runtime:
+  provider: ollama
+  base_url: http://127.0.0.1:11434
+  local_only: true
+  max_loaded_models: 1
+  max_parallel_requests: 1
+  initial_context_length: 8192
+  allow_cloud_fallback: false
+
+models:
+  general:
+    name: qwen3.5:4b
+    type: chat
+    enabled: true
+    roles: [reasoning, planning, quick_task, tool_use]
+    description: General reasoning, planning, and tool capable chat model.
+  coding:
+    name: qwen2.5-coder:3b
+    type: chat
+    enabled: true
+    roles: [code_generation, debugging, refactoring]
+    description: Coding specialist for implementation, debugging, and review.
+  embeddings:
+    name: qwen3-embedding:0.6b
+    type: embedding
+    enabled: true
+    roles: [repository_indexing, document_retrieval, semantic_search]
+    description: Local embedding model for repository and document retrieval.
+  fast:
+    name: qwen3.5:2b
+    type: chat
+    enabled: true
+    roles: [classification, lightweight_tasks]
+    description: Smaller model for lightweight tasks and quick summaries.
+
+execution:
+  initial_context_length: 8192
+  max_concurrent_generations: 1
+  request_timeout_seconds: 300
+  model_keep_alive: 30m
+  allow_cloud_fallback: false
+  require_local_runtime: true

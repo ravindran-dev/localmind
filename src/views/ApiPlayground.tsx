@@ -23,7 +23,7 @@ const PRESETS: PresetEndpoint[] = [
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(
       {
-        model: 'Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf',
+        model: 'general',
         messages: [
           { role: 'system', content: 'You are a local developer assistant.' },
           { role: 'user', content: 'Explain database connection pool starvation and prevention.' },
@@ -62,7 +62,7 @@ const PRESETS: PresetEndpoint[] = [
     name: 'List Installed Models',
     method: 'GET',
     endpoint: '/api/models',
-    description: 'Query all registered GGUF model files',
+    description: 'Query configured and installed Ollama model profiles',
     headers: { 'Content-Type': 'application/json' },
     body: '',
   },

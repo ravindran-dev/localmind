@@ -1,15 +1,58 @@
-import sqlite3
 import json
 import os
+import sqlite3
 import time
-from typing import Dict, Any, List, Optional
+from pathlib import Path
+from typing import Any
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "localmind.db")
+_legacy_db = Path(__file__).resolve().with_name("localmind.db")
+_explicit_db = os.environ.get("LOCALMIND_DB_PATH")
+_data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "localmind"
+DB_PATH = _explicit_db or str(_data_home / "localmind.db")
+
+
+def _migrate_legacy_db() -> None:
+    """Move runtime persistence out of the source tree while preserving app state."""
+    if _explicit_db or not _legacy_db.is_file() or Path(DB_PATH).exists():
+        return
+    target = Path(DB_PATH)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = target.with_name(f"{target.name}.{os.getpid()}.migrating")
+    try:
+        with sqlite3.connect(_legacy_db) as source, sqlite3.connect(temporary) as destination:
+            source.backup(destination)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    # The complete legacy database is preserved at the private target. Remove only JARVIS
+    # conversations, retrieval text, checkpoints, and approval paths from the tracked copy.
+    with sqlite3.connect(_legacy_db) as legacy:
+        tables = {row[0] for row in legacy.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "jarvis_messages" in tables:
+            legacy.execute("DELETE FROM jarvis_messages")
+        if "jarvis_sessions" in tables:
+            legacy.execute("DELETE FROM jarvis_sessions")
+        if "jarvis_index_chunks" in tables:
+            legacy.execute("DELETE FROM jarvis_index_chunks")
+        if "checkpoints" in tables:
+            legacy.execute("DELETE FROM checkpoints")
+        if "writes" in tables:
+            legacy.execute("DELETE FROM writes")
+        if "audit_logs" in tables:
+            legacy.execute("DELETE FROM audit_logs WHERE action LIKE 'coding_patch_%'")
+
+
+_migrate_legacy_db()
+
 
 def get_db_connection() -> sqlite3.Connection:
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
 
 def init_db():
     conn = get_db_connection()
@@ -91,19 +134,59 @@ def init_db():
     )
     """)
 
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS jarvis_sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS jarvis_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES jarvis_sessions(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+        content TEXT NOT NULL,
+        model TEXT,
+        created_at REAL NOT NULL
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS jarvis_messages_session_idx ON jarvis_messages(session_id, id)")
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS jarvis_index_chunks (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        embedding_json TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS jarvis_index_workspace_idx ON jarvis_index_chunks(workspace_id)")
+
+    # Preserve resumable LangGraph state across backend restarts while remaining
+    # compatible with databases created before checkpoint persistence existed.
+    execution_columns = {row[1] for row in cursor.execute("PRAGMA table_info(execution_runs)")}
+    if "state_data_json" not in execution_columns:
+        cursor.execute("ALTER TABLE execution_runs ADD COLUMN state_data_json TEXT")
+
     conn.commit()
     conn.close()
 
-def log_audit_event(action: str, details: Dict[str, Any]):
+
+def log_audit_event(action: str, details: dict[str, Any]):
     conn = get_db_connection()
     cursor = conn.cursor()
     event_id = f"aud-{int(time.time() * 1000)}"
     cursor.execute(
         "INSERT INTO audit_logs (id, timestamp, action, details_json) VALUES (?, ?, ?, ?)",
-        (event_id, time.time(), action, json.dumps(details))
+        (event_id, time.time(), action, json.dumps(details)),
     )
     conn.commit()
     conn.close()
+
 
 if __name__ == "__main__":
     init_db()

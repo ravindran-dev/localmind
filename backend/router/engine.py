@@ -1,66 +1,112 @@
-from typing import Dict, Any, Optional
+from typing import Any
+
 from backend.runtime.manager import runtime_manager
 
+
 class ModelRouterEngine:
+    @staticmethod
+    def recommended_scale(task_category: str, latency_priority: str | None = None) -> str:
+        if latency_priority == "fast":
+            return "off"
+        cat = task_category.lower().replace("-", "_")
+        if cat in {"reasoning", "synthesis", "root_cause", "planning"}:
+            return "high"
+        if cat in {"code", "coding", "debug", "refactoring", "stacktrace", "traceback"}:
+            return "medium"
+        if cat in {"classification", "filter", "fast", "summary", "quick_task", "quick", "simple"}:
+            return "off"
+        # General chat scales thinking with prompt complexity instead of paying
+        # a fixed medium budget (tens of seconds) on every conversational turn.
+        return "auto"
+
     def resolve_route(
-        self,
-        task_category: str,
-        latency_priority: Optional[str] = None,
-        allow_fallback: bool = True
-    ) -> Dict[str, Any]:
+        self, task_category: str, latency_priority: str | None = None, allow_fallback: bool = True
+    ) -> dict[str, Any]:
+        scale = self.recommended_scale(task_category, latency_priority)
         models = runtime_manager.list_models()
         if not models:
             return {
                 "selectedModelId": "default-fallback",
                 "modelName": "Default-Local-Model",
-                "reason": "No models registered; routed to default local runner."
+                "reason": "No models registered; routed to default local runner.",
+                "recommendedReasoningScale": scale,
             }
 
-        # 1. Fast classification
-        if task_category in ["classification", "filter", "fast"] or latency_priority == "fast":
-            fast_m = next((m for m in models if m["roleAlias"] == "fast-classifier"), None)
-            if fast_m:
-                return {
-                    "selectedModelId": fast_m["id"],
-                    "modelName": fast_m["name"],
-                    "reason": "Task requires low latency filtering; selected fast-classifier profile."
-                }
+        category = task_category.lower().replace("-", "_")
+        if category in {"embedding", "embeddings", "retrieval", "semantic_search", "indexing"}:
+            preferred, reason = (
+                "embeddings",
+                "Embedding and retrieval task routed to the local embedding profile.",
+            )
+        elif category in {
+            "code",
+            "coding",
+            "debug",
+            "debugging",
+            "refactoring",
+            "stacktrace",
+            "traceback",
+        }:
+            preferred, reason = "coding", "Code task routed to the configured coding specialist."
+        elif (
+            category
+            in {
+                "classification",
+                "filter",
+                "fast",
+                "summary",
+                "lightweight",
+                "quick_task",
+                "quick",
+                "simple",
+            }
+            or latency_priority == "fast"
+        ):
+            preferred, reason = "fast", "Latency-sensitive task routed to the fast local profile."
+        elif category in {"reasoning", "synthesis", "root_cause", "planning"}:
+            preferred, reason = (
+                "reasoning",
+                "Complex reasoning task routed to the reasoning profile.",
+            )
+        else:
+            preferred, reason = (
+                "general",
+                "General reasoning task routed to the primary local profile.",
+            )
 
-        # 2. Code Analysis & Stack traces
-        if task_category in ["code", "stacktrace", "traceback", "analysis"]:
-            code_m = next((m for m in models if m["roleAlias"] == "code-analysis"), None)
-            if code_m:
-                return {
-                    "selectedModelId": code_m["id"],
-                    "modelName": code_m["name"],
-                    "reason": "Task involves code syntax & stack traces; selected code-analysis specialist."
-                }
-
-        # 3. Deep reasoning / Synthesis
-        if task_category in ["reasoning", "synthesis", "root_cause"]:
-            reason_m = next((m for m in models if m["roleAlias"] == "reasoning"), None)
-            if reason_m and (reason_m["status"] == "loaded" or not allow_fallback):
-                return {
-                    "selectedModelId": reason_m["id"],
-                    "modelName": reason_m["name"],
-                    "reason": "High complexity crash investigation; selected deep reasoning model."
-                }
-
-        # 4. Fallback to loaded general model
-        loaded_general = next((m for m in models if m["roleAlias"] == "general" and m["status"] == "loaded"), None)
-        if loaded_general:
+        selected = next(
+            (
+                model
+                for model in models
+                if (model["id"] == preferred or preferred in model.get("roles", []))
+                and model.get("installed")
+            ),
+            None,
+        )
+        if selected is None and allow_fallback:
+            selected = next(
+                (model for model in models if model["id"] == "general" and model.get("installed")),
+                None,
+            )
+            if selected:
+                reason = f"Preferred profile unavailable; routed locally to the general profile. {reason}"
+        if selected is None:
+            selected = next((model for model in models if model.get("installed")), None)
+            if selected:
+                reason = f"Preferred and general profiles unavailable; routed locally to {selected['name']}. {reason}"
+        if selected is None:
             return {
-                "selectedModelId": loaded_general["id"],
-                "modelName": loaded_general["name"],
-                "reason": "General reasoning task profile; selected active loaded model."
+                "selectedModelId": "",
+                "modelName": "",
+                "reason": "No configured local model is installed; cloud fallback is disabled.",
+                "recommendedReasoningScale": scale,
             }
-
-        # Default first model
-        chosen = models[0]
         return {
-            "selectedModelId": chosen["id"],
-            "modelName": chosen["name"],
-            "reason": "Deterministic fallback applied to first available local model."
+            "selectedModelId": selected["id"],
+            "modelName": selected["name"],
+            "reason": reason,
+            "recommendedReasoningScale": scale,
         }
+
 
 router_engine = ModelRouterEngine()

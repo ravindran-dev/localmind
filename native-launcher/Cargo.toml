@@ -1,0 +1,10 @@
+[package]
+name = "localmind-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Native launcher for the loopback-only LocalMind JARVIS runtime"
+license = "MIT"
+
+[[bin]]
+name = "localmind"
+path = "src/main.rs"

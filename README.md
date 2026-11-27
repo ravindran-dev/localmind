@@ -30,3 +30,20 @@ If you are developing a production application, we recommend enabling type-aware
 ```
 
 See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
+# LocalMind JARVIS
+
+JARVIS is LocalMind's terminal assistant and agent runtime. Install the
+loopback-only terminal stack with Git, `uv`, and stable Rust already available:
+
+```bash
+git clone --depth 1 https://github.com/ravindran-dev/localmind.git "$HOME/.local/share/localmind" && bash "$HOME/.local/share/localmind/install.sh"
+```
+
+Open a new terminal and run `@jarvis`. The installer builds a native `localmind`
+launcher and links `@jarvis` to it. For terminal animation and color details,
+agent events, the SDK, and update instructions, see
+[`docs/setup/sdk-and-installation.md`](docs/setup/sdk-and-installation.md).
+
+The Rust system-monitor project in `~/Jarvis` forwards `jarvis` and
+`jarvis assistant ...` into this same session/runtime; `jarvis monitor` keeps
+its native host dashboard.

@@ -3,7 +3,7 @@ import React from 'react';
 import { ChevronRight, Workflow, Play, Save, RefreshCw, Server } from 'lucide-react';
 import { useLocalMind } from '../../context/LocalMindContext';
 
-const titles = { orchestrator: 'Orchestrator Studio', models: 'Model Workshop', runs: 'Execution Runs', playground: 'API Playground', workflows: 'Workflow Library', settings: 'Runtime & Settings' };
+const titles = { jarvis: 'JARVIS', agents: 'Agents & Graphs', orchestrator: 'Orchestrator Studio', models: 'Model Workshop', runs: 'Execution Runs', playground: 'API Playground', workflows: 'Workflow Library', settings: 'Runtime & Settings' };
 
 export const TopBar: React.FC = () => {
   const { activeView, activeWorkflow, workflows, setActiveWorkflow, useRealBackend, setUseRealBackend, triggerWorkflowRun, triggerWorkflowSave, isExecuting, canRunWorkflow, refreshModels, refreshRuns, refreshWorkflows, isBackendConnected, pendingModels } = useLocalMind();

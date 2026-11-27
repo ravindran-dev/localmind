@@ -1,6 +1,6 @@
 export type ModelFormat = 'GGUF' | 'SafeTensors' | 'PyTorch';
-export type ModelStatus = 'loaded' | 'unloaded' | 'loading' | 'error' | 'unavailable';
-export type ModelRole = 'fast-classifier' | 'reasoning' | 'code-analysis' | 'embedder' | 'general';
+export type ModelStatus = 'loaded' | 'generating' | 'unloaded' | 'loading' | 'error' | 'unavailable';
+export type ModelRole = 'fast' | 'coding' | 'embeddings' | 'general' | 'other' | 'fast-classifier' | 'reasoning' | 'code-analysis' | 'embedder';
 
 export interface Model {
   id: string;
@@ -12,12 +12,18 @@ export interface Model {
   contextLength: number;
   path: string;
   status: ModelStatus;
-  backend: 'llama.cpp' | 'vllm' | 'mock';
+  backend: 'ollama' | 'llama.cpp' | 'vllm' | 'mock';
   roleAlias: ModelRole;
+  roles?: string[];
+  capabilities?: string[];
   memoryUsageMb: number;
   measuredLatencyTps?: number;
   lastLoadedAt?: string;
   description?: string;
+  installed?: boolean;
+  modelType?: 'chat' | 'embedding';
+  processor?: 'GPU' | 'CPU/GPU' | 'CPU' | null;
+  gpuInferenceAvailable?: boolean;
 }
 
 export type NodeCategory = 'input' | 'model' | 'agent' | 'tool' | 'control';
@@ -127,6 +133,16 @@ export interface RuntimeStatus {
   backendEngine: string;
   loopbackEnforced: boolean;
   uptimeSeconds: number;
+  ollamaAvailable?: boolean;
+  ollamaBaseUrl?: string;
+  ollamaVersion?: string | null;
+  gpuInferenceAvailable?: boolean;
+  nvidiaGpuDetected?: boolean;
+  usingCpuOffload?: boolean;
+  activeGenerations?: number;
+  loadedModels?: string[];
+  localOnly?: boolean;
+  cloudFallbackAllowed?: boolean;
 }
 
 export interface AppSettings {

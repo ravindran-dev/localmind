@@ -1,12 +1,9 @@
-import { Dialog } from '../components/ui/Dialog';
-import { Select } from '../components/ui/Select';
 import React, { useState, useMemo } from 'react';
-import { Cpu, Play, Zap, Layers, Plus, Search, Copy, Check } from 'lucide-react';
+import { Cpu, Play, Zap, Layers, Search, Copy, Check, RefreshCw } from 'lucide-react';
 import { useLocalMind } from '../context/LocalMindContext';
-import { ModelRole } from '../types';
 
 export const ModelsWorkshop: React.FC = () => {
-  const { models, loadModel, unloadModel, adapter, addToast, refreshModels, pendingModels } = useLocalMind();
+  const { models, loadModel, unloadModel, adapter, addToast, refreshModels, pendingModels, runtimeStatus } = useLocalMind();
   const [selectedModelId, setSelectedModelId] = useState<string>(models[0]?.id || '');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [testPrompt, setTestPrompt] = useState<string>(
@@ -20,15 +17,7 @@ export const ModelsWorkshop: React.FC = () => {
     tokens: number;
   } | null>(null);
   const [copiedOutput, setCopiedOutput] = useState<boolean>(false);
-  const [copiedPath, setCopiedPath] = useState<boolean>(false);
-
-  // Model registration modal state
-  const [isRegistering, setIsRegistering] = useState(false);
-  const [registerError, setRegisterError] = useState('');
   const [testedModelId, setTestedModelId] = useState('');
-  const [showRegisterModal, setShowRegisterModal] = useState<boolean>(false);
-  const [newModelPath, setNewModelPath] = useState<string>('');
-  const [newModelRole, setNewModelRole] = useState<ModelRole>('code-analysis');
 
   const filteredModels = useMemo(() => {
     if (!searchQuery.trim()) return models;
@@ -59,39 +48,11 @@ export const ModelsWorkshop: React.FC = () => {
     }
   };
 
-  const handleRegister = async () => {
-    if (isRegistering) return;
-    if (!newModelPath.trim().toLowerCase().endsWith('.gguf')) { setRegisterError('Choose a local model file with a .gguf extension.'); return; }
-    setRegisterError('');
-    setIsRegistering(true);
-    try {
-      const filename = newModelPath.split('\\').pop()?.split('/').pop() || 'model.gguf';
-      await adapter.registerModel({
-        name: filename,
-        path: newModelPath.trim(),
-        format: 'GGUF',
-        quantization: 'Q4_K_M',
-        roleAlias: newModelRole,
-      });
-      setShowRegisterModal(false);
-      await refreshModels();
-      addToast(`Successfully registered model: ${filename}`, 'success');
-    } catch (err: any) {
-      setRegisterError(err.message);
-    } finally { setIsRegistering(false); }
-  };
-
   const handleCopyOutput = async () => {
     if (!testResult?.response) return;
     try { await navigator.clipboard.writeText(testResult.response); setCopiedOutput(true); setTimeout(() => setCopiedOutput(false), 2000); }
     catch { addToast('Could not copy output. Check clipboard access.', 'error'); }
   };
-  const handleCopyPath = async () => {
-    if (!selectedModel?.path) return;
-    try { await navigator.clipboard.writeText(selectedModel.path); setCopiedPath(true); setTimeout(() => setCopiedPath(false), 2000); }
-    catch { addToast('Could not copy the file path.', 'error'); }
-  };
-
   const PROMPT_PRESETS = [
     { label: 'Database Timeout', text: 'Analyze this database connection pool timeout: pool exhausted with 50/50 active connections.' },
     { label: 'Code Review', text: 'Inspect this SQL query for deadlocks: SELECT * FROM orders WHERE status = "pending" FOR UPDATE;' },
@@ -107,7 +68,7 @@ export const ModelsWorkshop: React.FC = () => {
             Local Model Workshop
           </h1>
           <p style={{ fontSize: 13, color: 'var(--text-muted)', marginTop: 2, margin: 0 }}>
-            Manage registered GGUF models, inspect runtime status, and test prompts with your selected data source.
+            Live Ollama inventory, model lifecycle, and local inference status.
           </p>
         </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
@@ -129,9 +90,9 @@ export const ModelsWorkshop: React.FC = () => {
               }}
             />
           </div>
-          <button onClick={() => { setRegisterError(''); setShowRegisterModal(true); }} className="btn btn-primary" style={{ padding: '5px 12px', fontSize: 13 }}>
-            <Plus size={13} />
-            <span>Register GGUF Model</span>
+          <button onClick={() => void refreshModels()} className="btn btn-primary" style={{ padding: '5px 12px', fontSize: 13 }}>
+            <RefreshCw size={13} />
+            <span>Sync Ollama</span>
           </button>
         </div>
       </div>
@@ -146,7 +107,7 @@ export const ModelsWorkshop: React.FC = () => {
             </span>
           </div>
           <span style={{ fontSize: 12, fontFamily: 'var(--font-mono)', color: 'var(--accent-cyan)' }}>
-            Inference Engine: llama.cpp GGUF Native
+            Inference Engine: Ollama · {runtimeStatus?.nvidiaGpuDetected ? 'NVIDIA detected' : 'GPU unavailable'}
           </span>
         </div>
 
@@ -164,9 +125,9 @@ export const ModelsWorkshop: React.FC = () => {
             </tr>
           </thead>
           <tbody>
-            {!filteredModels.length && <tr><td colSpan={8}><div className="empty-state"><Layers size={26} /><h2>{searchQuery ? 'No matching models' : 'No models registered'}</h2><p>{searchQuery ? 'Try another name or role.' : 'Register a local GGUF model to start working with inference.'}</p></div></td></tr>}
+            {!filteredModels.length && <tr><td colSpan={8}><div className="empty-state"><Layers size={26} /><h2>{searchQuery ? 'No matching models' : 'Ollama inventory is empty'}</h2><p>{searchQuery ? 'Try another name or role.' : 'Pull a model with Ollama, then sync the inventory.'}</p></div></td></tr>}
             {filteredModels.map((m) => {
-              const isLoaded = m.status === 'loaded';
+              const isLoaded = m.status === 'loaded' || m.status === 'generating';
               const isSelected = selectedModel?.id === m.id;
               return (
                 <tr
@@ -215,7 +176,7 @@ export const ModelsWorkshop: React.FC = () => {
 
                       </div>
                     ) : (
-                      <span style={{ color: 'var(--text-muted)' }}>0 MB</span>
+                      <span style={{ color: 'var(--text-muted)' }}>{m.installed ? 'Not loaded' : 'Unavailable'}</span>
                     )}
                   </td>
                   <td style={{ padding: '10px 12px', fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)' }}>
@@ -223,11 +184,13 @@ export const ModelsWorkshop: React.FC = () => {
                   </td>
                   <td style={{ padding: '10px 12px' }}>
                     <span className={`badge ${isLoaded ? 'badge-mint' : 'badge-muted'}`} style={{ fontSize: 11 }}>
-                      {m.status.toUpperCase()}
+                      {m.status === 'unloaded' && m.installed ? 'INSTALLED' : m.status.toUpperCase()}
                     </span>
                   </td>
                   <td style={{ padding: '10px 16px', textAlign: 'right' }}>
-                    {isLoaded ? (
+                    {m.status === 'generating' ? (
+                      <button disabled className="btn btn-sm" style={{ padding: '3px 10px', fontSize: 12 }}>Generating…</button>
+                    ) : isLoaded ? (
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
@@ -244,7 +207,7 @@ export const ModelsWorkshop: React.FC = () => {
                           e.stopPropagation();
                           loadModel(m.id);
                         }}
-                        disabled={pendingModels.includes(m.id) || m.status === 'loading' || m.status === 'unavailable'} className="btn btn-sm btn-mint"
+                        disabled={pendingModels.includes(m.id) || m.status === 'loading' || m.status === 'unavailable' || m.installed === false} className="btn btn-sm btn-mint"
                         style={{ padding: '3px 10px', fontSize: 12 }}
                       >
                         {pendingModels.includes(m.id) ? 'Loading…' : 'Load model'}
@@ -382,14 +345,11 @@ export const ModelsWorkshop: React.FC = () => {
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 9, fontSize: 13 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid var(--border-subtle)', paddingBottom: 6 }}>
-                <span style={{ color: 'var(--text-muted)' }}>File Path:</span>
+                <span style={{ color: 'var(--text-muted)' }}>Model Store:</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, maxWidth: 220 }}>
                   <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {selectedModel.path}
                   </span>
-                  <button onClick={handleCopyPath} className="btn-icon" style={{ padding: 2, color: 'var(--text-muted)' }} title="Copy path">
-                    {copiedPath ? <Check size={10} color="#10b981" /> : <Copy size={10} />}
-                  </button>
                 </div>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid var(--border-subtle)', paddingBottom: 6 }}>
@@ -420,8 +380,8 @@ export const ModelsWorkshop: React.FC = () => {
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ color: 'var(--text-muted)' }}>Memory Allocation:</span>
-                <span style={{ fontFamily: 'var(--font-mono)', color: selectedModel.status === 'loaded' ? 'var(--accent-mint)' : 'var(--text-muted)', fontWeight: 600 }}>
-                  {selectedModel.status === 'loaded' ? `${selectedModel.memoryUsageMb} MB (${(Math.round((selectedModel.memoryUsageMb / 1024) * 10) / 10).toFixed(1)} GB)` : '0 MB (Evicted)'}
+                <span style={{ fontFamily: 'var(--font-mono)', color: selectedModel.status === 'loaded' || selectedModel.status === 'generating' ? 'var(--accent-mint)' : 'var(--text-muted)', fontWeight: 600 }}>
+                  {selectedModel.status === 'loaded' || selectedModel.status === 'generating' ? `${selectedModel.memoryUsageMb} MB (${(Math.round((selectedModel.memoryUsageMb / 1024) * 10) / 10).toFixed(1)} GB)` : selectedModel.installed ? 'Not loaded' : 'Unavailable'}
                 </span>
               </div>
             </div>
@@ -429,20 +389,6 @@ export const ModelsWorkshop: React.FC = () => {
         </div>
       )}
 
-      {/* Register Model Modal Dialog */}
-      {showRegisterModal && <Dialog title="Register local model" onClose={() => setShowRegisterModal(false)} busy={isRegistering}>
-        <p>Register a GGUF file already stored on this device. Availability is checked by the selected backend.</p>
-        <form onSubmit={event => { event.preventDefault(); void handleRegister(); }}>
-          <label htmlFor="model-path">Absolute file path (.gguf)</label>
-          <input id="model-path" type="text" required placeholder="C:\models\model.gguf" value={newModelPath} onChange={event => setNewModelPath(event.target.value)} disabled={isRegistering} />
-          <label htmlFor="model-role">Router role</label>
-          <Select id="model-role" aria-label="Router role" value={newModelRole} onValueChange={value => setNewModelRole(value as ModelRole)} disabled={isRegistering}>
-            <option value="general">General reasoning</option><option value="fast-classifier">Fast classifier</option><option value="code-analysis">Code analysis</option><option value="reasoning">Deep reasoning</option><option value="embedder">Embeddings</option>
-          </Select>
-          {registerError && <p role="alert" className="field-error">{registerError}</p>}
-          <footer><button type="button" className="btn" onClick={() => setShowRegisterModal(false)} disabled={isRegistering}>Cancel</button><button type="submit" className="btn btn-primary" disabled={isRegistering}>{isRegistering ? 'Registering…' : 'Register model'}</button></footer>
-        </form>
-      </Dialog>}
     </div>
   );
 };

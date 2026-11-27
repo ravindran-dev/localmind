@@ -9,12 +9,14 @@ const RunsInspector = React.lazy(() => import('./views/RunsInspector').then(modu
 const ApiPlayground = React.lazy(() => import('./views/ApiPlayground').then(module => ({ default: module.ApiPlayground })));
 const WorkflowsLibrary = React.lazy(() => import('./views/WorkflowsLibrary').then(module => ({ default: module.WorkflowsLibrary })));
 const SettingsView = React.lazy(() => import('./views/SettingsView').then(module => ({ default: module.SettingsView })));
+const JarvisHome = React.lazy(() => import('./views/JarvisHome').then(module => ({ default: module.JarvisHome })));
+const AgentsView = React.lazy(() => import('./views/AgentsView').then(module => ({ default: module.AgentsView })));
 
 const AppShell: React.FC = () => {
   const { activeView, isLoadingData, isBackendConnected, useRealBackend, retryWorkspace } = useLocalMind();
   const [visited, setVisited] = React.useState<string[]>([activeView]);
   React.useEffect(() => { setVisited(previous => previous.includes(activeView) ? previous : [...previous, activeView]); }, [activeView]);
-  const views = { orchestrator: OrchestratorStudio, models: ModelsWorkshop, runs: RunsInspector, playground: ApiPlayground, workflows: WorkflowsLibrary, settings: SettingsView };
+  const views = { jarvis: JarvisHome, agents: AgentsView, orchestrator: OrchestratorStudio, models: ModelsWorkshop, runs: RunsInspector, playground: ApiPlayground, workflows: WorkflowsLibrary, settings: SettingsView };
 
   return (
     <div id="app-shell" style={{ display: 'flex', width: '100%', height: '100dvh', background: 'var(--bg-app)', overflow: 'hidden' }}>

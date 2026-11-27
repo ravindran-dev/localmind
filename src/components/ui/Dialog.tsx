@@ -2,7 +2,7 @@ import React, { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 
-export function Dialog({ title, onClose, children, busy = false }: { title: string; onClose: () => void; children: React.ReactNode; busy?: boolean }) {
+export function Dialog({ title, onClose, children, busy = false, className = '' }: { title: string; onClose: () => void; children: React.ReactNode; busy?: boolean; className?: string }) {
   const titleId = useId();
   const panel = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -14,7 +14,7 @@ export function Dialog({ title, onClose, children, busy = false }: { title: stri
     return () => { if (main) main.inert = false; previous?.focus(); };
   }, []);
   return createPortal(<div className="dialog-backdrop" onPointerDown={event => { if (event.target === event.currentTarget && !busy) onClose(); }}>
-    <section ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="dialog-panel"
+    <section ref={panel} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className={`dialog-panel ${className}`.trim()}
       onKeyDown={event => {
         if (event.key === 'Escape' && !busy) { event.preventDefault(); event.stopPropagation(); onClose(); }
         if (event.key !== 'Tab') return;

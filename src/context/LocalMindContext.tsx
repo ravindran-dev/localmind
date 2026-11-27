@@ -4,10 +4,10 @@ import type { IDataAdapter } from '../services/adapter';
 import { DevDataAdapter } from '../services/devAdapter';
 import { ApiDataAdapter } from '../services/apiAdapter';
 
-export type ActiveView = 'orchestrator' | 'models' | 'runs' | 'playground' | 'workflows' | 'settings';
+export type ActiveView = 'jarvis' | 'agents' | 'orchestrator' | 'models' | 'runs' | 'playground' | 'workflows' | 'settings';
 interface Toast { id: string; type: 'info' | 'success' | 'warning' | 'error'; message: string }
-const views: ActiveView[] = ['orchestrator', 'models', 'runs', 'playground', 'workflows', 'settings'];
-const viewFromHash = (): ActiveView => { const view = location.hash.replace(/^#\/?/, '') as ActiveView; return views.includes(view) ? view : 'orchestrator'; };
+const views: ActiveView[] = ['jarvis', 'agents', 'orchestrator', 'models', 'runs', 'playground', 'workflows', 'settings'];
+const viewFromHash = (): ActiveView => { const view = location.hash.replace(/^#\/?/, '') as ActiveView; return views.includes(view) ? view : 'jarvis'; };
 const message = (error: unknown) => error instanceof Error ? error.message : 'Unexpected error';
 
 interface LocalMindContextType {

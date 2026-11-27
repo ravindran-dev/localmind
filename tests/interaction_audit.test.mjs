@@ -25,7 +25,9 @@ test('2. Live FastAPI Backend Health & Hardware Resources', async () => {
   assert.equal(res.status, 200, 'Runtime resources endpoint must return 200 OK');
   const data = await res.json();
   assert.equal(data.status, 'online');
-  assert.equal(data.backendEngine, 'llama.cpp');
+  assert.equal(data.backendEngine, 'Ollama');
+  assert.equal(data.ollamaAvailable, true);
+  assert.equal(data.localOnly, true);
   assert.ok(data.memoryTotalMb > 0);
   assert.ok(data.memoryUsedMb > 0);
 });
@@ -38,7 +40,8 @@ test('3. Model Inventory & Lifecycle Operations', async () => {
   assert.ok(Array.isArray(models));
   assert.ok(models.length >= 2, 'Should have installed models');
 
-  const targetModel = models[0];
+  const targetModel = models.find((model) => model.id === 'general' && model.installed);
+  assert.ok(targetModel, 'General profile must be installed in Ollama');
 
   // 3b. Load model
   const resLoad = await fetch(`${API_BASE}/api/models/${targetModel.id}/load`, { method: 'POST' });
@@ -105,7 +108,7 @@ test('5. API Playground Endpoints Execution', async () => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: 'Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf',
+      model: 'general',
       messages: [{ role: 'user', content: 'What is connection timeout?' }],
       temperature: 0.1,
     }),

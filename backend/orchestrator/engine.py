@@ -1,36 +1,41 @@
-import time
 import json
-from typing import Dict, Any, List, Optional, TypedDict
-from langgraph.graph import StateGraph, START, END
-from backend.workflows.reprolens import reprolens_pipeline
+import time
+import uuid
+from typing import Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
 from backend.database import get_db_connection, log_audit_event
+from backend.security.trust import trust_layer
+from backend.workflows.reprolens import reprolens_pipeline
+
 
 class ReproLensGraphState(TypedDict):
     run_id: str
     workflow_id: str
     raw_logs: str
     sanitized_logs: str
-    error_info: Dict[str, Any]
-    diagnosis: Dict[str, Any]
-    evidence: Dict[str, Any]
+    error_info: dict[str, Any]
+    diagnosis: dict[str, Any]
+    evidence: dict[str, Any]
     approval_granted: bool
-    final_output: Dict[str, Any]
-    events: List[Dict[str, Any]]
+    final_output: dict[str, Any]
+    events: list[dict[str, Any]]
     status: str
+
 
 class WorkflowOrchestrator:
     def __init__(self):
-        self.active_runs: Dict[str, Dict[str, Any]] = {}
+        self.active_runs: dict[str, dict[str, Any]] = {}
         self._build_graph()
 
     def _build_graph(self):
         builder = StateGraph(ReproLensGraphState)
 
         def node_redact(state: ReproLensGraphState):
-            t_start = time.time()
             res = reprolens_pipeline.stage_2_redact(state["raw_logs"])
             ev = {
-                "id": f"ev-{int(time.time()*1000)}-1",
+                "id": f"ev-{int(time.time() * 1000)}-1",
                 "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                 "nodeId": "node-redactor",
                 "nodeLabel": "Privacy Redactor",
@@ -44,7 +49,7 @@ class WorkflowOrchestrator:
         def node_extract(state: ReproLensGraphState):
             res = reprolens_pipeline.stage_3_extract_errors(state["sanitized_logs"])
             ev = {
-                "id": f"ev-{int(time.time()*1000)}-2",
+                "id": f"ev-{int(time.time() * 1000)}-2",
                 "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                 "nodeId": "node-extractor",
                 "nodeLabel": "Error & Env Extractor",
@@ -56,9 +61,32 @@ class WorkflowOrchestrator:
             return state
 
         def node_diagnose(state: ReproLensGraphState):
-            res = reprolens_pipeline.stage_4_route_and_diagnose(state["error_info"], state["sanitized_logs"])
+            from backend.runtime.manager import RuntimeUnavailable
+            last_exc: Exception | None = None
+            res: dict[str, Any] | None = None
+            for attempt in range(2):
+                try:
+                    res = reprolens_pipeline.stage_4_route_and_diagnose(
+                        state["error_info"], state["sanitized_logs"]
+                    )
+                    break
+                except RuntimeUnavailable as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        state["events"].append({
+                            "id": f"ev-{int(time.time() * 1000)}-retry",
+                            "timestamp": time.strftime("%H:%M:%S", time.localtime()),
+                            "nodeId": "node-diagnostician",
+                            "nodeLabel": "Root Cause Agent",
+                            "eventType": "retry",
+                            "message": f"Transient runtime error; retrying root cause diagnosis ({exc}).",
+                        })
+                        time.sleep(0.25)
+            if res is None:
+                assert last_exc is not None
+                raise last_exc
             ev_router = {
-                "id": f"ev-{int(time.time()*1000)}-3",
+                "id": f"ev-{int(time.time() * 1000)}-3",
                 "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                 "nodeId": "node-router",
                 "nodeLabel": "Model Router",
@@ -66,7 +94,7 @@ class WorkflowOrchestrator:
                 "message": f"Routed to {res['model_used']} ({res['routing_reason']}).",
             }
             ev_diag = {
-                "id": f"ev-{int(time.time()*1000)}-4",
+                "id": f"ev-{int(time.time() * 1000)}-4",
                 "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                 "nodeId": "node-diagnostician",
                 "nodeLabel": "Root Cause Agent",
@@ -78,14 +106,16 @@ class WorkflowOrchestrator:
             return state
 
         def node_verify(state: ReproLensGraphState):
-            res = reprolens_pipeline.stage_5_verify_evidence(state["diagnosis"], state["sanitized_logs"])
+            res = reprolens_pipeline.stage_5_verify_evidence(
+                state["diagnosis"], state["sanitized_logs"]
+            )
             ev = {
-                "id": f"ev-{int(time.time()*1000)}-5",
+                "id": f"ev-{int(time.time() * 1000)}-5",
                 "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                 "nodeId": "node-verifier",
                 "nodeLabel": "Evidence Verifier",
                 "eventType": "node_complete",
-                "message": f"Verified {res['grounded_evidence_count']} excerpts. Claims confirmed grounded.",
+                "message": f"Collected {res['grounded_evidence_count']} grounded log excerpt(s); model hypotheses still require review.",
             }
             state["events"].append(ev)
             state["evidence"] = res
@@ -104,16 +134,23 @@ class WorkflowOrchestrator:
 
         self.compiled_graph = builder.compile()
 
-    def run_workflow(self, workflow_id: str, inputs: Dict[str, Any]) -> Dict[str, Any]:
-        run_id = f"run-{int(time.time() * 1000) % 1000000}"
-        raw_logs = inputs.get("rawLogs") or inputs.get("inputPayload") or (
-            "2026-10-11 18:22:04 [ERROR] worker-3 auth token=eyJhGciOi... IP=192.168.1.104\n"
-            "Traceback (most recent call last):\n"
-            "  File \"server.py\", line 142, in process_batch\n"
-            "    conn = pool.get_connection(timeout=3.0)\n"
-            "  File \"db_pool.py\", line 88, in get_connection\n"
-            "    raise ConnectionTimeoutError(\"Database pool exhausted: 50/50 connections active\")\n"
-            "ConnectionTimeoutError: Database pool exhausted"
+    def run_workflow(self, workflow_id: str, inputs: dict[str, Any]) -> dict[str, Any]:
+        run_id = f"run-{uuid.uuid4().hex[:12]}"
+        started_epoch = time.time()
+        started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started_epoch))
+        raw_logs = (
+            inputs.get("rawLogs")
+            or inputs.get("inputLogs")
+            or inputs.get("inputPayload")
+            or (
+                "2026-10-11 18:22:04 [ERROR] worker-3 auth token=eyJhGciOi... IP=192.168.1.104\n"
+                "Traceback (most recent call last):\n"
+                '  File "server.py", line 142, in process_batch\n'
+                "    conn = pool.get_connection(timeout=3.0)\n"
+                '  File "db_pool.py", line 88, in get_connection\n'
+                '    raise ConnectionTimeoutError("Database pool exhausted: 50/50 connections active")\n'
+                "ConnectionTimeoutError: Database pool exhausted"
+            )
         )
 
         initial_state: ReproLensGraphState = {
@@ -128,7 +165,7 @@ class WorkflowOrchestrator:
             "final_output": {},
             "events": [
                 {
-                    "id": f"ev-{int(time.time()*1000)}-0",
+                    "id": f"ev-{int(time.time() * 1000)}-0",
                     "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                     "nodeId": "node-log-input",
                     "nodeLabel": "Raw Log Input",
@@ -139,9 +176,61 @@ class WorkflowOrchestrator:
             "status": "running",
         }
 
-        # Run through LangGraph pipeline up to verifier
-        start_time = time.time()
-        final_state = self.compiled_graph.invoke(initial_state)
+        # Retain completed LangGraph node updates so a failed workflow can
+        # report its last successful node and preserve partial state.
+        final_state: dict[str, Any] = dict(initial_state)
+        last_completed: str | None = None
+        try:
+            for update in self.compiled_graph.stream(initial_state, stream_mode="updates"):
+                for node_name, node_state in update.items():
+                    last_completed = node_name
+                    final_state.update(node_state)
+        except Exception as exc:
+            detail, _ = trust_layer.redact_secrets(str(exc) or exc.__class__.__name__)
+            stages = {
+                "redactor": ("node-redactor", "Privacy Redactor"),
+                "extractor": ("node-extractor", "Error & Environment Extractor"),
+                "diagnostician": ("node-diagnostician", "Root Cause Agent"),
+                "verifier": ("node-verifier", "Evidence Verifier"),
+            }
+            next_node = {None: "redactor", "redactor": "extractor", "extractor": "diagnostician",
+                         "diagnostician": "verifier"}.get(last_completed, "orchestrator")
+            node_id, node_label = stages.get(next_node, ("node-orchestrator", "LangGraph Orchestrator"))
+            model = None
+            if next_node == "diagnostician":
+                try:
+                    from backend.router.engine import router_engine
+                    route = router_engine.resolve_route("reasoning")
+                    model = route.get("modelName") or route.get("selectedModelId")
+                except Exception:
+                    pass
+            message = f"{node_label} failed ({exc.__class__.__name__})"
+            if model:
+                message += f" using {model}"
+            message += f": {detail}"
+            error = {"stage": node_label, "type": exc.__class__.__name__, "message": detail, "model": model}
+            final_state["status"] = "failed"
+            final_state["error"] = error
+            final_state.setdefault("events", []).append({
+                "id": f"ev-{uuid.uuid4().hex[:12]}",
+                "timestamp": time.strftime("%H:%M:%S", time.localtime()),
+                "nodeId": node_id, "nodeLabel": node_label, "eventType": "error", "message": message,
+            })
+            run_record = {
+                "id": run_id, "workflowId": workflow_id,
+                "workflowName": "ReproLens — Local Log-to-Bug-Report", "status": "failed",
+                "startedAt": started_at,
+                "completedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "durationMs": int((time.time() - started_epoch) * 1000),
+                "totalTokens": 0, "promptTokens": 0, "completionTokens": 0,
+                "events": final_state.get("events", []), "approvalState": None,
+                "finalOutput": error, "state_data": {**final_state, "raw_logs": ""},
+            }
+            self.active_runs[run_id] = run_record
+            self._persist_run(run_record)
+            log_audit_event("workflow_failed", {"run_id": run_id, "workflow_id": workflow_id,
+                                                 "stage": node_label, "error_type": exc.__class__.__name__})
+            return run_record
 
         # Human Approval Gate checkpoint
         approval_gate = {
@@ -150,24 +239,27 @@ class WorkflowOrchestrator:
             "prompt": "Authorize exporting the sanitized bug report and generating GitHub markdown issue?",
             "data": {
                 "error_type": final_state["error_info"].get("error_type"),
-                "location": final_state["error_info"].get("fault_location")
+                "location": final_state["error_info"].get("fault_location"),
             },
             "requestedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
 
+        inference_meta = final_state.get("diagnosis", {}).get("inference_meta", {})
         run_record = {
             "id": run_id,
             "workflowId": workflow_id,
             "workflowName": "ReproLens — Local Log-to-Bug-Report",
             "status": "paused_approval",
-            "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "durationMs": int((time.time() - start_time) * 1000),
-            "totalTokens": 1420,
-            "promptTokens": 890,
-            "completionTokens": 530,
+            "startedAt": started_at,
+            "durationMs": int((time.time() - started_epoch) * 1000),
+            "totalTokens": inference_meta.get("totalTokens", 0),
+            "promptTokens": inference_meta.get("promptTokens", 0),
+            "completionTokens": inference_meta.get("completionTokens", 0),
             "events": final_state["events"],
             "approvalState": approval_gate,
-            "state_data": final_state,
+            # The raw upload can contain secrets. Keep only the redacted form in
+            # persistent checkpoints; approval resume does not need raw bytes.
+            "state_data": {**final_state, "raw_logs": ""},
         }
 
         self.active_runs[run_id] = run_record
@@ -175,7 +267,9 @@ class WorkflowOrchestrator:
         log_audit_event("workflow_started", {"run_id": run_id, "workflow_id": workflow_id})
         return run_record
 
-    def resume_run(self, run_id: str, approved: bool, feedback: Optional[str] = None) -> Dict[str, Any]:
+    def resume_run(
+        self, run_id: str, approved: bool, feedback: str | None = None
+    ) -> dict[str, Any]:
         run = self.active_runs.get(run_id)
         if not run:
             # Try fetching from DB
@@ -184,26 +278,25 @@ class WorkflowOrchestrator:
                 raise ValueError(f"Run {run_id} not found")
             self.active_runs[run_id] = run
 
-        if approved:
-            state = run.get("state_data", {})
-            error_info = state.get("error_info", {
-                "error_type": "ConnectionTimeoutError",
-                "fault_location": "db_pool.py:88",
-                "error_message": "Database pool exhausted: 50/50 connections active",
-                "detected_env": ["Python 3.13", "Linux 6.8"]
-            })
-            diagnosis = state.get("diagnosis", {
-                "probable_cause": "Database connection pool socket leak during burst timeouts.",
-                "reproduction_steps": ["1. Init pool", "2. Trigger 60 reqs", "3. Catch timeout"]
-            })
-            evidence = state.get("evidence", {
-                "quotes": ["db_pool.py:88: ConnectionTimeoutError: Database pool exhausted"]
-            })
+        if run.get("status") != "paused_approval":
+            raise ValueError(f"Run {run_id} is {run.get('status')}; only paused workflows can resume")
 
-            issue_result = reprolens_pipeline.stage_6_generate_github_issue(error_info, diagnosis, evidence)
+        if approved:
+            state = run.get("state_data")
+            if not isinstance(state, dict) or not all(
+                key in state for key in ("error_info", "diagnosis", "evidence")
+            ):
+                raise ValueError(f"Run {run_id} has no persisted checkpoint and cannot resume safely")
+            error_info = state["error_info"]
+            diagnosis = state["diagnosis"]
+            evidence = state["evidence"]
+
+            issue_result = reprolens_pipeline.stage_6_generate_github_issue(
+                error_info, diagnosis, evidence
+            )
 
             ev_appr = {
-                "id": f"ev-{int(time.time()*1000)}-appr",
+                "id": f"ev-{int(time.time() * 1000)}-appr",
                 "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                 "nodeId": "node-approval",
                 "nodeLabel": "Human Authorization",
@@ -211,7 +304,7 @@ class WorkflowOrchestrator:
                 "message": f"Authorization granted. Feedback: '{feedback or 'Approved'}'.",
             }
             ev_out = {
-                "id": f"ev-{int(time.time()*1000)}-out",
+                "id": f"ev-{int(time.time() * 1000)}-out",
                 "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                 "nodeId": "node-output",
                 "nodeLabel": "Verified GitHub Issue",
@@ -227,7 +320,7 @@ class WorkflowOrchestrator:
             run["durationMs"] = (run.get("durationMs") or 1200) + 350
         else:
             ev_rej = {
-                "id": f"ev-{int(time.time()*1000)}-rej",
+                "id": f"ev-{int(time.time() * 1000)}-rej",
                 "timestamp": time.strftime("%H:%M:%S", time.localtime()),
                 "nodeId": "node-approval",
                 "nodeLabel": "Human Authorization",
@@ -243,7 +336,19 @@ class WorkflowOrchestrator:
         log_audit_event("workflow_resumed", {"run_id": run_id, "approved": approved})
         return run
 
-    def get_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+    def retry_run(self, run_id: str) -> dict[str, Any]:
+        run = self.get_run(run_id)
+        if not run:
+            raise ValueError(f"Run {run_id} not found")
+        if run.get("status") != "failed":
+            raise ValueError(f"Run {run_id} is {run.get('status')}; only failed workflows can be retried")
+        state = run.get("state_data") or {}
+        sanitized_logs = state.get("sanitized_logs")
+        if not isinstance(sanitized_logs, str) or not sanitized_logs.strip():
+            raise ValueError(f"Run {run_id} has no persisted sanitized logs to retry")
+        return self.run_workflow(run["workflowId"], {"rawLogs": sanitized_logs})
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
         if run_id in self.active_runs:
             return self.active_runs[run_id]
 
@@ -264,38 +369,51 @@ class WorkflowOrchestrator:
             "totalTokens": row["total_tokens"],
             "promptTokens": row["prompt_tokens"],
             "completionTokens": row["completion_tokens"],
-            "approvalState": json.loads(row["approval_state_json"]) if row["approval_state_json"] else None,
-            "finalOutput": json.loads(row["final_output_json"]) if row["final_output_json"] else None,
+            "approvalState": json.loads(row["approval_state_json"])
+            if row["approval_state_json"]
+            else None,
+            "finalOutput": json.loads(row["final_output_json"])
+            if row["final_output_json"]
+            else None,
             "events": json.loads(row["events_json"]) if row["events_json"] else [],
+            "state_data": json.loads(row["state_data_json"]) if row["state_data_json"] else None,
         }
 
-    def list_runs(self) -> List[Dict[str, Any]]:
+    def list_runs(self) -> list[dict[str, Any]]:
         conn = get_db_connection()
         rows = conn.execute("SELECT * FROM execution_runs ORDER BY started_at DESC").fetchall()
         runs = []
         for r in rows:
-            runs.append({
-                "id": r["id"],
-                "workflowId": r["workflow_id"],
-                "workflowName": r["workflow_name"],
-                "status": r["status"],
-                "startedAt": r["started_at"],
-                "completedAt": r["completed_at"],
-                "durationMs": r["duration_ms"],
-                "totalTokens": r["total_tokens"],
-                "events": json.loads(r["events_json"]) if r["events_json"] else [],
-                "approvalState": json.loads(r["approval_state_json"]) if r["approval_state_json"] else None,
-                "finalOutput": json.loads(r["final_output_json"]) if r["final_output_json"] else None,
-            })
+            runs.append(
+                {
+                    "id": r["id"],
+                    "workflowId": r["workflow_id"],
+                    "workflowName": r["workflow_name"],
+                    "status": r["status"],
+                    "startedAt": r["started_at"],
+                    "completedAt": r["completed_at"],
+                    "durationMs": r["duration_ms"],
+                    "totalTokens": r["total_tokens"],
+                    "promptTokens": r["prompt_tokens"],
+                    "completionTokens": r["completion_tokens"],
+                    "events": json.loads(r["events_json"]) if r["events_json"] else [],
+                    "approvalState": json.loads(r["approval_state_json"])
+                    if r["approval_state_json"]
+                    else None,
+                    "finalOutput": json.loads(r["final_output_json"])
+                    if r["final_output_json"]
+                    else None,
+                }
+            )
         conn.close()
         return runs
 
-    def _persist_run(self, run: Dict[str, Any]):
+    def _persist_run(self, run: dict[str, Any]):
         conn = get_db_connection()
         conn.execute(
             """INSERT OR REPLACE INTO execution_runs
-               (id, workflow_id, workflow_name, status, started_at, completed_at, duration_ms, total_tokens, prompt_tokens, completion_tokens, approval_state_json, final_output_json, events_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (id, workflow_id, workflow_name, status, started_at, completed_at, duration_ms, total_tokens, prompt_tokens, completion_tokens, approval_state_json, final_output_json, events_json, state_data_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 run["id"],
                 run["workflowId"],
@@ -310,9 +428,11 @@ class WorkflowOrchestrator:
                 json.dumps(run["approvalState"]) if run.get("approvalState") else None,
                 json.dumps(run["finalOutput"]) if run.get("finalOutput") else None,
                 json.dumps(run["events"]),
-            )
+                json.dumps(run.get("state_data")) if run.get("state_data") else None,
+            ),
         )
         conn.commit()
         conn.close()
+
 
 orchestrator = WorkflowOrchestrator()

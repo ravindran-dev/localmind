@@ -18,7 +18,7 @@ export class ApiDataAdapter implements IDataAdapter {
   }
 
   private async request(url: string, init: RequestInit = {}): Promise<Response> {
-    return fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(init.method && init.method !== 'GET' ? 120000 : 10000) });
+    return fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(init.method && init.method !== 'GET' ? 300000 : 10000) });
   }
 
   async getRuntimeStatus(): Promise<RuntimeStatus> {
@@ -34,14 +34,14 @@ export class ApiDataAdapter implements IDataAdapter {
   }
 
   async getModel(id: string): Promise<Model | null> {
-    const res = await this.request(`${this.baseUrl}/api/models/${id}`);
+    const res = await this.request(`${this.baseUrl}/api/models/${encodeURIComponent(id)}`);
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   }
 
   async loadModel(id: string): Promise<Model> {
-    const res = await this.request(`${this.baseUrl}/api/models/${id}/load`, { method: 'POST' });
+    const res = await this.request(`${this.baseUrl}/api/models/${encodeURIComponent(id)}/load`, { method: 'POST' });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.detail || `HTTP ${res.status}`);
@@ -50,7 +50,7 @@ export class ApiDataAdapter implements IDataAdapter {
   }
 
   async unloadModel(id: string): Promise<Model> {
-    const res = await this.request(`${this.baseUrl}/api/models/${id}/unload`, { method: 'POST' });
+    const res = await this.request(`${this.baseUrl}/api/models/${encodeURIComponent(id)}/unload`, { method: 'POST' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   }
@@ -59,7 +59,7 @@ export class ApiDataAdapter implements IDataAdapter {
     modelId: string,
     prompt: string
   ): Promise<{ response: string; latencyTps: number; durationMs: number; tokens: number }> {
-    const res = await this.request(`${this.baseUrl}/api/models/${modelId}/chat`, {
+    const res = await this.request(`${this.baseUrl}/api/models/${encodeURIComponent(modelId)}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt, maxTokens: 512, temperature: 0.2 }),
@@ -68,7 +68,7 @@ export class ApiDataAdapter implements IDataAdapter {
     const data = await res.json();
     return {
       response: data.response,
-      latencyTps: data.latencyTps,
+      latencyTps: data.latencyTps ?? 0,
       durationMs: data.durationMs,
       tokens: data.completionTokens,
     };

@@ -127,7 +127,7 @@ export const SettingsView: React.FC = () => {
                   onValueChange={(value) => handleChange('inferenceEngine', value)}
                   style={{ width: '100%', fontSize: 13 }}
                 >
-                  <option value="llama.cpp">llama.cpp (GGUF Native)</option>
+                  <option value="ollama">Ollama (local runtime)</option>
                   <option value="vllm" disabled>vLLM (Future Adapter)</option>
                 </Select>
               </div>
@@ -141,10 +141,10 @@ export const SettingsView: React.FC = () => {
                   onValueChange={(value) => handleChange('defaultModelAlias', value as ModelRole)}
                   style={{ width: '100%', fontSize: 13 }}
                 >
-                  <option value="general">general (8B instruct)</option>
-                  <option value="fast-classifier">fast-classifier (3.8B mini)</option>
-                  <option value="code-analysis">code-analysis (Coder 7B)</option>
-                  <option value="reasoning">reasoning (14B deep CoT)</option>
+                  <option value="general">general (Qwen 3.5 4B)</option>
+                  <option value="coding">coding (Qwen 2.5 Coder 3B)</option>
+                  <option value="fast">fast (Qwen 3.5 2B)</option>
+                  <option value="embeddings">embeddings (Qwen3 Embedding 0.6B)</option>
                 </Select>
               </div>
 
@@ -155,7 +155,7 @@ export const SettingsView: React.FC = () => {
                 <input id="settings-directory"
                   type="text"
                   value={form.modelsDirectory}
-                  onChange={(e) => handleChange('modelsDirectory', e.target.value)}
+                  readOnly
                   style={{ width: '100%', fontSize: 13 }}
                 />
               </div>
@@ -319,7 +319,13 @@ export const SettingsView: React.FC = () => {
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                 <span style={{ color: 'var(--text-muted)' }}>GPU Acceleration:</span>
-                <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-primary)' }}>Not measured</span>
+                <span style={{ fontFamily: 'var(--font-mono)', color: runtimeStatus?.gpuInferenceAvailable ? 'var(--accent-mint)' : 'var(--text-primary)' }}>
+                  {runtimeStatus?.ollamaAvailable
+                    ? runtimeStatus.gpuInferenceAvailable
+                      ? runtimeStatus.usingCpuOffload ? 'GPU model loaded · CPU offload in use' : 'GPU model loaded and ready'
+                      : runtimeStatus.nvidiaGpuDetected ? 'NVIDIA detected · no model using GPU now' : 'NVIDIA GPU not detected'
+                    : 'Ollama unavailable'}
+                </span>
               </div>
             </div>
           </div>

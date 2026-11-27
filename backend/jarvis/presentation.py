@@ -1,0 +1,119 @@
+"""Local presentation shapes for evidence-backed JARVIS responses."""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+def disk_usage_presentation(evidence: dict[str, Any]) -> dict[str, Any] | None:
+    if evidence.get("category") != "storage":
+        return None
+
+    items = evidence.get("largest_items", [])
+    folders: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        path = str(item.get("path", ""))
+        # `du /` reports the scanned filesystem itself; show its capacity below,
+        # but do not rank the mount root as a consuming folder.
+        if not path or path == "/" or path in seen:
+            continue
+        seen.add(path)
+        scope = str(item.get("scope", "unknown"))
+        scan_label = "root" if scope == "/" else scope.rsplit("/", 1)[-1] or scope
+        folders.append({
+            "rank": len(folders) + 1,
+            "path": path,
+            "size": str(item.get("size", "unknown")),
+            "filesystem": scan_label,
+        })
+        if len(folders) == 10:
+            break
+
+    filesystems: list[dict[str, str]] = []
+    for check in evidence.get("checks", []):
+        if check.get("command", [None])[0] != "df":
+            continue
+        for line in check.get("output", "").splitlines():
+            columns = line.split()
+            if len(columns) >= 7 and columns[-1] in {"/", "/home"}:
+                filesystems.append({
+                    "mount": columns[-1],
+                    "total": columns[2],
+                    "used": columns[3],
+                    "available": columns[4],
+                    "used_percent": columns[5],
+                })
+
+    largest = folders[0] if folders else None
+    headline = (
+        f"Largest readable folder: `{largest['path']}` at {largest['size']}."
+        if largest else "No readable directory sizes were returned by the scan."
+    )
+    return {
+        "kind": "disk_usage",
+        "title": "Disk usage",
+        "headline": headline,
+        "folders": folders,
+        "filesystems": filesystems,
+        "note": evidence.get("coverage_note", "Directory scan only; unreadable paths may be omitted."),
+    }
+
+
+def disk_usage_markdown(presentation: dict[str, Any]) -> str:
+    lines = ["### Largest disk consumers", "", presentation["headline"], ""]
+    folders = presentation.get("folders", [])
+    if folders:
+        lines.extend([
+            "| # | Folder | Size | Scan scope |",
+            "|---:|---|---:|---|",
+        ])
+        for item in folders:
+            path = str(item["path"]).replace("|", "\\|").replace("`", "\\`")
+            scope = str(item["filesystem"]).replace("|", "\\|").replace("`", "\\`")
+            lines.append(f"| {item['rank']} | `{path}` | {item['size']} | `{scope}` |")
+        lines.append("")
+    filesystems = presentation.get("filesystems", [])
+    if filesystems:
+        lines.extend([
+            "**Filesystem capacity**",
+            "",
+            "| Mount | Total | Used | Available | Usage |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        for item in filesystems:
+            lines.append(
+                f"| `{item['mount']}` | {item['total']} | {item['used']} | "
+                f"{item['available']} | {item['used_percent']} |"
+            )
+        lines.append("")
+    lines.extend(["_Scope note:_ " + str(presentation["note"])])
+    return "\n".join(lines)
+
+
+def process_list_markdown(snapshot: dict[str, Any]) -> str:
+    """Render the process collector's measured rows without model paraphrase."""
+    observer = snapshot.get("observer", {})
+    identity = f"{observer.get('user', 'unknown')} (UID {observer.get('uid', 'unknown')})"
+    elevated = "root privileges" if observer.get("elevated") else "current user privileges"
+    processes = snapshot.get("processes", [])
+    lines = [
+        f"### Running processes · {snapshot.get('total_visible', len(processes))} visible",
+        "",
+        f"Observed under **{identity}** using {elevated}; no commands were started.",
+        "",
+        "| PID | Process | User | State | RSS | Threads |",
+        "|---:|---|---|---|---:|---:|",
+    ]
+    for item in processes:
+        rss = item.get("memory_bytes")
+        size = f"{rss / 1024**2:.1f} MiB" if isinstance(rss, int) else "unavailable"
+        name = str(item.get("process", "unknown")).replace("|", "\\|")
+        user = str(item.get("user", "unknown")).replace("|", "\\|")
+        lines.append(f"| {item.get('pid', '?')} | `{name}` | {user} | {item.get('state', 'unknown')} | {size} | {item.get('threads') or '—'} |")
+    if snapshot.get("inaccessible"):
+        lines.extend(["", f"{snapshot['inaccessible']} process entries changed or denied access during collection."])
+    if snapshot.get("listed", 0) < snapshot.get("total_visible", 0):
+        lines.extend(["", f"Showing {snapshot['listed']} of {snapshot['total_visible']} visible processes; the snapshot is capped for response size."])
+    lines.extend(["", "_Context: live local `/proc` process snapshot via psutil; protected details follow the service user's Linux permissions._"])
+    return "\n".join(lines)

@@ -1,16 +1,25 @@
+import threading
 import time
+from typing import Any
+
 import psutil
-from typing import Dict, Any, Optional, Tuple
+
 
 class HardwareScheduler:
-    def __init__(self, max_concurrency: int = 2, memory_threshold_percent: float = 95.0, idle_timeout_mins: int = 15):
+    def __init__(
+        self,
+        max_concurrency: int = 1,
+        memory_threshold_percent: float = 90.0,
+        idle_timeout_mins: int = 5,
+    ):
         self.max_concurrency = max_concurrency
         self.memory_threshold_percent = memory_threshold_percent
         self.idle_timeout_mins = idle_timeout_mins
         self.active_jobs = 0
-        self.model_last_used: Dict[str, float] = {}
+        self.model_last_used: dict[str, float] = {}
+        self._lock = threading.Lock()
 
-    def get_hardware_metrics(self) -> Dict[str, Any]:
+    def get_hardware_metrics(self) -> dict[str, Any]:
         mem = psutil.virtual_memory()
         cpu_percent = psutil.cpu_percent(interval=0.1)
         return {
@@ -22,7 +31,7 @@ class HardwareScheduler:
             "active_jobs": self.active_jobs,
         }
 
-    def can_admit_model_load(self, estimated_mb: int) -> Tuple[bool, Optional[str]]:
+    def can_admit_model_load(self, estimated_mb: int) -> tuple[bool, str | None]:
         mem = psutil.virtual_memory()
         avail_mb = int(mem.available / (1024 * 1024))
         # Ensure at least 500MB headroom or memory_percent limit
@@ -31,14 +40,16 @@ class HardwareScheduler:
         return True, None
 
     def acquire_inference_slot(self) -> bool:
-        if self.active_jobs >= self.max_concurrency:
-            return False
-        self.active_jobs += 1
-        return True
+        with self._lock:
+            if self.active_jobs >= self.max_concurrency:
+                return False
+            self.active_jobs += 1
+            return True
 
     def release_inference_slot(self):
-        if self.active_jobs > 0:
-            self.active_jobs -= 1
+        with self._lock:
+            if self.active_jobs > 0:
+                self.active_jobs -= 1
 
     def record_model_usage(self, model_id: str):
         self.model_last_used[model_id] = time.time()
@@ -51,5 +62,6 @@ class HardwareScheduler:
             if now - last_time > idle_threshold_sec:
                 evict.append(model_id)
         return evict
+
 
 scheduler = HardwareScheduler()
