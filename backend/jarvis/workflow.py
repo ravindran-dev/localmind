@@ -10,12 +10,16 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
 from backend.database import DB_PATH
+from backend.jarvis import system as jarvis_system
 from backend.jarvis import tools as jarvis_tools
 from backend.router.engine import router_engine
 
 
 class JarvisState(TypedDict, total=False):
     request: str
+    workspace_tools: bool
+    structured_output: bool
+    has_image_context: bool
     mode: str
     category: str
     model_id: str
@@ -99,8 +103,14 @@ def _classify(state: JarvisState) -> dict[str, Any]:
         category = "coding"
     elif mode == "system":
         category = "system"
+    elif state.get("has_image_context"):
+        category = "general"
     elif (re.search(r"\b(?:read|open|show|list|find|search|write|create|edit|modify|rename|move|copy)\b", request)
           and ("/" in request or any(word in words for word in ("file", "files", "folder", "folders", "directory", "directories", "workspace", "home")))):
+        category = "coding"
+    elif re.search(r"\b(?:create|write|develop|build|make|implement|generate|design|draft)\b", request) and words.intersection(
+        {"script", "scripts", "automation", "automations", "calculator", "app", "application", "gui", "timer"}
+    ):
         category = "coding"
     elif source_like:
         # A pasted source snippet plus "space complexity" is a code question;
@@ -108,6 +118,8 @@ def _classify(state: JarvisState) -> dict[str, Any]:
         category = "coding"
     elif any(word in words for word in ("summarize", "summary", "classify", "extract", "convert", "format", "rewrite", "briefly")) or "quick task" in request:
         category = "quick"
+    elif "nizho" in words and not jarvis_system.is_nizho_host():
+        category = "general"
     elif any(term in request for term in _DESKTOP_TERMS):
         # Desktop/compositor questions are about *this* machine: collect its
         # live session and config instead of answering generically.
@@ -126,7 +138,12 @@ def _classify(state: JarvisState) -> dict[str, Any]:
         category = "quick"
     else:
         category = "general"
-    model_category = "code" if category == "coding" else "quick_task" if category == "quick" else "general"
+    model_category = (
+        "general" if state.get("has_image_context") else
+        "tool_use" if category == "coding" and (state.get("workspace_tools") or state.get("structured_output")) else
+        "code" if category == "coding" else
+        "quick_task" if category == "quick" else "general"
+    )
     resolved = router_engine.resolve_route(model_category, allow_fallback=True)
     areas = _system_areas(request) if category == "system" else []
     return {"category": category, "model_id": resolved["selectedModelId"],

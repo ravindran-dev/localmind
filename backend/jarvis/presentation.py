@@ -5,6 +5,22 @@ from __future__ import annotations
 from typing import Any
 
 
+def nizho_update_markdown(evidence: dict[str, Any]) -> str | None:
+    if evidence.get("kind") != "nizho_bootc":
+        return None
+    if not evidence.get("available"):
+        return f"Nizho update status is unavailable. {evidence['error']}"
+    lines = ["### Nizho deployments", "", "| Deployment | Version |", "|---|---|"]
+    for label, entry in evidence["deployments"].items():
+        version = (entry.get("version") or "Version unavailable") if entry else "None reported"
+        version = " ".join(version.split()).replace("|", "\\|")
+        if entry and entry["download_only"]:
+            version += " (downloaded)"
+        lines.append(f"| {label.title()} | {version} |")
+    lines.extend(["", f"Snapshot age: {evidence['snapshot_age_seconds']} seconds."])
+    return "\n".join(lines)
+
+
 def disk_usage_presentation(evidence: dict[str, Any]) -> dict[str, Any] | None:
     if evidence.get("category") != "storage":
         return None

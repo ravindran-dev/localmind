@@ -9,10 +9,14 @@ import re
 import shutil
 import subprocess
 
+from backend.jarvis import system
+
 PACKAGE_NAME = re.compile(r"^[A-Za-z0-9@._+-]{1,128}$")
 
 
 def _archon() -> str:
+    if system.is_nizho_host():
+        raise RuntimeError("This Archon CLI workflow resolves Arch packages. Use Nizho's app or image update workflow.")
     executable = shutil.which("archon")
     if not executable:
         raise RuntimeError("Archon is not installed or is missing from PATH.")

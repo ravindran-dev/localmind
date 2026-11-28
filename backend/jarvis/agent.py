@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import re
 from collections.abc import Iterator
@@ -11,17 +10,18 @@ from typing import Any
 from backend.jarvis import tools as jarvis_tools
 from backend.runtime.manager import runtime_manager
 
-_TOOL_NAMES = {"filesystem.list", "filesystem.read", "filesystem.write", "workspace.search"}
+_TOOL_NAMES = {"filesystem.list", "filesystem.read"}
 _JSON_FENCE = re.compile(r"```(?:json)?\s*\n([\s\S]*?)\n```", re.I)
 
 
 def _extract_text_tool_calls(raw_text: str) -> list[dict[str, Any]]:
     """Parse tool calls when a small local model emits JSON in content instead of tool_calls."""
-    candidates = _JSON_FENCE.findall(raw_text) or [raw_text.strip()]
+    fenced = _JSON_FENCE.fullmatch(raw_text.strip())
+    candidates = [fenced[1] if fenced else raw_text.strip()]
     calls: list[dict[str, Any]] = []
     for candidate in candidates:
         text = candidate.strip()
-        if not text.startswith("{"):
+        if not text.startswith(("{", "[")):
             continue
         try:
             payload = json.loads(text)
@@ -53,83 +53,89 @@ def stream_coding_turn(
     messages: list[dict[str, Any]],
     max_tokens: int,
     workspace_path: str,
+    reasoning_scale: float | str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream model text and validated local filesystem tool results."""
     schemas = _tool_schemas()
-    stream_params = inspect.signature(runtime_manager.chat_stream).parameters
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in stream_params.values())
-    extra_kwargs: dict[str, Any] = {}
-    if has_var_kw or "reasoning_scale" in stream_params:
-        extra_kwargs["reasoning_scale"] = "medium"
-    if has_var_kw or "task_category" in stream_params:
-        extra_kwargs["task_category"] = "coding"
-
-    for _ in range(10):
-        assistant_message: dict[str, Any] = {}
+    messages = list(messages)
+    seen_calls: set[str] = set()
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    for step in range(6):
         tool_calls: list[dict[str, Any]] = []
         text_parts: list[str] = []
+        done = False
+        # Leave the final request for synthesis, even if the model wants more reads.
+        active_tools = schemas if step < 5 else None
         for line in runtime_manager.chat_stream(
-            model_id, messages, max_tokens, 0.2, tools=schemas, **extra_kwargs
+            model_id, messages, max_tokens, 0.2, tools=active_tools,
+            reasoning_scale=reasoning_scale if reasoning_scale is not None else "off",
+            task_category="coding",
         ):
             event = json.loads(line)
             if event.get("error"):
                 raise RuntimeError(f"Ollama tool turn failed: {event['error']}")
-            current = event.get("message", {})
-            if current:
-                assistant_message = current
-            thought = current.get("thinking") or current.get("reasoning_content") or ""
+            current = event.get("message") or {}
+            thought = current.get("thinking") or current.get("reasoning_content")
             if thought:
                 yield {"event": "thought", "text": thought}
-            text = current.get("content", "")
-            if text:
-                text_parts.append(text)
-            if current.get("tool_calls"):
-                tool_calls = current["tool_calls"]
+            if current.get("content"):
+                text_parts.append(current["content"])
+            tool_calls.extend(current.get("tool_calls") or [])
+            if event.get("done"):
+                done = True
+                usage["prompt_tokens"] += event.get("prompt_eval_count", 0)
+                usage["completion_tokens"] += event.get("eval_count", 0)
 
+        if not done:
+            raise RuntimeError("Ollama disconnected during the workspace turn.")
         raw_text = "".join(text_parts)
         if not tool_calls and raw_text:
-            tool_calls = _extract_text_tool_calls(raw_text)
+            fallback_calls = _extract_text_tool_calls(raw_text)
+            if fallback_calls:
+                tool_calls = fallback_calls
+                raw_text = ""
 
         if not tool_calls:
-            if not text_parts:
-                raise RuntimeError("The coding model returned neither text nor a workspace tool call.")
+            if not raw_text.strip():
+                raise RuntimeError("The model returned neither an answer nor a workspace tool call.")
             yield {"event": "token", "text": raw_text}
+            yield {"event": "usage", **usage}
             return
+        if not active_tools:
+            raise RuntimeError("The workspace read limit was reached before the model answered.")
 
-        if not assistant_message:
-            assistant_message = {"role": "assistant", "content": raw_text}
-        messages.append(assistant_message)
+        tool_calls = tool_calls[:3]
+        messages.append({"role": "assistant", "content": raw_text,
+                         "tool_calls": tool_calls})
         for call in tool_calls:
             function = call.get("function", {})
             name = str(function.get("name", ""))
             arguments = function.get("arguments", {})
             try:
+                if name not in _TOOL_NAMES:
+                    raise PermissionError("This tool turn only allows workspace reads.")
                 if isinstance(arguments, str):
                     arguments = json.loads(arguments)
                 if not isinstance(arguments, dict):
                     raise ValueError("Tool arguments must be an object.")
+                signature = json.dumps([name, arguments], sort_keys=True)
+                if signature in seen_calls:
+                    raise ValueError("This read already ran. Use its result or another path or offset.")
+                seen_calls.add(signature)
                 result = jarvis_tools.invoke(
-                    name, arguments, agent_id="coding",
-                    context={"workspace_path": workspace_path},
+                    name, arguments, agent_id="coding", context={"workspace_path": workspace_path},
                 )
-                tool_result = {"status": result.get("status", "completed"),
-                               "result": result.get("result", {})}
-            except (KeyError, PermissionError, ValueError, OSError, UnicodeError) as exc:
+                tool_result = {"status": result["status"], "result": result["result"]}
+            except (KeyError, PermissionError, ValueError, OSError, OverflowError) as exc:
                 tool_result = {"status": "failed", "error": str(exc)}
-            result_value = tool_result.get("result", {})
+            value = tool_result.get("result", {})
             if tool_result.get("error"):
-                detail = str(tool_result["error"])
-            elif isinstance(result_value, dict) and isinstance(result_value.get("entries"), list):
-                detail = f"{len(result_value['entries'])} entries"
-            elif isinstance(result_value, dict) and isinstance(result_value.get("content"), str):
-                detail = f"Read {len(result_value['content'])} characters"
-            elif isinstance(result_value, dict) and result_value.get("written"):
-                detail = "File written successfully"
+                detail = tool_result["error"]
+            elif "entries" in value:
+                detail = f"{len(value['entries'])} entries"
             else:
-                detail = str(tool_result.get("status", "completed")).replace("_", " ").title()
-            yield {"event": "tool", "name": name,
-                   "path": str(arguments.get("path", "")),
+                detail = f"Read {len(value.get('content', ''))} characters"
+            yield {"event": "tool", "name": name, "path": str(value.get("path", "")),
                    "status": tool_result["status"], "detail": detail}
             messages.append({"role": "tool", "tool_name": name,
                              "content": json.dumps(tool_result, ensure_ascii=False)})
-    raise RuntimeError("The coding agent reached its ten-step workspace tool limit.")

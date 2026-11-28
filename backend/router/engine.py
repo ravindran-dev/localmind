@@ -83,15 +83,23 @@ class ModelRouterEngine:
             ),
             None,
         )
-        if selected is None and allow_fallback:
+        if selected is None and allow_fallback and preferred != "embeddings":
             selected = next(
                 (model for model in models if model["id"] == "general" and model.get("installed")),
                 None,
             )
             if selected:
                 reason = f"Preferred profile unavailable; routed locally to the general profile. {reason}"
-        if selected is None:
-            selected = next((model for model in models if model.get("installed")), None)
+        elif allow_fallback and preferred == "fast" and selected and selected.get("status") == "unloaded":
+            warm = next((model for model in models if model["id"] == "general"
+                         and model.get("status") == "loaded"), None)
+            if warm:
+                selected = warm
+                reason = "Kept the resident primary model to avoid a reload for this quick task."
+        if selected is None and allow_fallback:
+            kind = "embedding" if preferred == "embeddings" else "chat"
+            selected = next((model for model in models if model.get("installed")
+                             and model.get("modelType", "chat") == kind), None)
             if selected:
                 reason = f"Preferred and general profiles unavailable; routed locally to {selected['name']}. {reason}"
         if selected is None:

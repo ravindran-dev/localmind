@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import getpass
+import importlib.util
+import json
 import os
 import re
 import shutil
@@ -17,6 +19,7 @@ from backend.security.trust import trust_layer
 
 OUTPUT_LIMIT = 24_000
 _DU_LINE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)([KMGTPE]?)\s+(.+?)\s*$")
+_NIZHO_STATUS_FILE = Path("/run/nizho/bootc-status.json")
 
 
 def _run(argv: list[str], timeout: float = 5.0, env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -51,6 +54,80 @@ def _os_release() -> dict[str, str]:
     except OSError:
         pass
     return info
+
+
+def platform_context(request: str) -> str:
+    """Describe the observed host and the requested deployment target independently."""
+    release = _os_release()
+    if not release:
+        return ""
+    host = release.get("pretty_name", release.get("id", "Linux"))
+    desktop_name = os.environ.get("XDG_CURRENT_DESKTOP", "unknown")
+    session = os.environ.get("XDG_SESSION_TYPE", "unknown")
+    facts = [f"Observed host: {host}; desktop: {desktop_name}; session: {session}."]
+    target_nizho = is_nizho_host(release) or bool(re.search(r"\bnizho\b", request, re.I))
+    if target_nizho:
+        facts.append(
+            "Nizho target: Fedora bootc, immutable OS image, atomic image updates, KDE Plasma Wayland. "
+            "Read Nizho privacy status through org.nizho.nizhod on the system D-Bus. Keep projects and generated scripts "
+            "in user space. Prefer a user systemd timer for scheduled work. Deliver OS changes through "
+            "the image build and approved update flow. Host tool availability does not prove Nizho availability."
+        )
+    if re.search(r"\b(gui|desktop app|calculator|graphical|qt|gtk|script|automation)\b", request, re.I):
+        executables = ("python3", "bash", "systemctl", "qml", "qml6", "qmake6", "node", "cargo")
+        available = [name for name in executables if shutil.which(name)]
+        for binding in ("PySide6", "PyQt6"):
+            if importlib.util.find_spec(binding):
+                available.append(binding)
+        if importlib.util.find_spec("tkinter") and importlib.util.find_spec("_tkinter"):
+            available.append("Python tkinter")
+        facts.append("Tools found on the observed host: " + (", ".join(available) or "none of those checked") + ".")
+        if target_nizho:
+            facts.append("For a native Nizho GUI, prefer Qt 6 / Qt Quick when the target supplies its runtime. "
+                         "Reuse an existing project stack when appropriate. State dependency assumptions.")
+    return " ".join(facts)
+
+
+def is_nizho_host(release: dict[str, str] | None = None) -> bool:
+    if release is None:
+        release = _os_release()
+    return (release.get("id") == "nizho"
+            or Path("/usr/lib/systemd/system/nizhod.service").is_file())
+
+
+def _nizho_update_status() -> dict[str, Any]:
+    """Consume the same unprivileged status snapshot as the Nizho shell."""
+    result: dict[str, Any] = {"category": "updates", "kind": "nizho_bootc", "observed_at": time.time(),
+                              "source": str(_NIZHO_STATUS_FILE)}
+    try:
+        with _NIZHO_STATUS_FILE.open("rb") as snapshot:
+            age = result["observed_at"] - os.fstat(snapshot.fileno()).st_mtime
+            if not 0 <= age < 720:
+                raise ValueError("Nizho's update snapshot is stale or has an invalid timestamp.")
+            payload = json.loads(snapshot.read(256 * 1024))
+        if (not isinstance(payload, dict) or payload.get("apiVersion") != "org.containers.bootc/v1"
+                or payload.get("kind") != "BootcHost" or not isinstance(payload.get("status"), dict)):
+            raise ValueError("Nizho's update snapshot has an unsupported format.")
+        status = payload["status"]
+        deployments = {}
+        for name in ("booted", "staged", "rollback"):
+            entry = status.get(name)
+            if entry is None:
+                deployments[name] = None
+                continue
+            if (not isinstance(entry, dict) or not isinstance(entry.get("incompatible"), bool)
+                    or not isinstance(entry.get("pinned"), bool)):
+                raise ValueError(f"Invalid {name} deployment in Nizho's update snapshot.")
+            image = entry.get("image") or {}
+            version = image.get("version") if isinstance(image, dict) else None
+            deployments[name] = {"version": version if isinstance(version, str) else None,
+                                 "download_only": entry.get("downloadOnly") is True}
+        if deployments["booted"] is None:
+            raise ValueError("Nizho's update snapshot does not identify the running deployment.")
+        return {**result, "available": True, "snapshot_age_seconds": round(age),
+                "deployments": deployments, "read_only": status.get("readOnly") is True}
+    except (OSError, ValueError) as exc:
+        return {**result, "available": False, "error": str(exc)}
 
 
 def _psi_pressure() -> dict[str, str]:
@@ -242,6 +319,9 @@ def inspect(category: str) -> dict[str, Any]:
         return processes()
     if key in {"health", "inspect"}:
         return health()
+    if key == "updates" and is_nizho_host():
+        return _nizho_update_status()
+    bootc = shutil.which("bootc")
     commands: dict[str, list[list[str]]] = {
         "hardware": [["lscpu"], ["free", "-h"], ["lsusb"], ["lspci", "-nn"], ["sensors", "-j"]],
         "drivers": [["lspci", "-nnk"], ["nvidia-smi", "-q"], ["lsmod"]],
@@ -256,10 +336,10 @@ def inspect(category: str) -> dict[str, Any]:
         "logs": [["journalctl", "-p", "err", "-b", "--no-pager", "-n", "80", "-o", "short-iso"],
                  ["journalctl", "-k", "-p", "warning", "-b", "--no-pager", "-n", "80", "-o", "short-iso"]],
         "ports": [["ss", "-H", "-lntup"]],
-        "updates": [["checkupdates"]] if shutil.which("checkupdates") else (
+        "updates": [["bootc", "status", "--json"]] if bootc else [["checkupdates"]] if shutil.which("checkupdates") else (
             [["apt", "list", "--upgradable"]] if shutil.which("apt") else [["checkupdates"]]
         ),
-        "packages": [["pacman", "-Dk"], ["pacman", "-Qdt"]] if shutil.which("pacman") else (
+        "packages": [["rpm", "-qa", "--qf", "%{NAME}\\n"]] if bootc else [["pacman", "-Dk"], ["pacman", "-Qdt"]] if shutil.which("pacman") else (
             [["dpkg-query", "-f", "${Package}\t${Version}\t${Status}\n", "-W"]] if shutil.which("dpkg-query") else [["pacman", "-Dk"], ["pacman", "-Qdt"]]
         ),
     }
@@ -277,7 +357,8 @@ def inspect(category: str) -> dict[str, Any]:
     if key == "updates":
         for result in checks:
             # Arch checkupdates uses exit code 2 to report an empty update list.
-            if result.get("available") and result.get("exit_code") == 2 and not result.get("output", "").strip():
+            if (result["command"][0] == "checkupdates" and result.get("available")
+                    and result.get("exit_code") == 2 and not result.get("output", "").strip()):
                 result["exit_code"] = 0
                 result["status"] = "no_updates"
     result: dict[str, Any] = {"observed_at": time.time(), "category": key,

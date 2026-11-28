@@ -16,7 +16,7 @@ The main code paths are `src/views/JarvisHome.tsx`, `src/components/ui/Dialog.ts
 
 ### Root commands from the terminal
 
-Direct system actions entered as `@jarvis <request>` route to the command agent, which proposes one command. LocalMind displays the requesting agent, exact command, and working directory before running that one command through `sudo`. `@jarvis run ...` also runs its exact argv through `sudo`; no `--root` switch is needed. `sudo` uses the system's normal authentication timeout and asks for a password when required. LocalMind does not read or save it. The password prompt is owned by Linux `sudo`, so LocalMind cannot restyle it as a branded popup. The LocalMind backend, chat, memory, and read-only inspection stay under the normal user account.
+Direct system actions entered as `@jarvis <request>` route to the command agent, which proposes one command. LocalMind displays the requesting agent, exact command, and working directory and asks for confirmation before running the command through `sudo`. `@jarvis run ...` also runs its exact argv through `sudo`; no `--root` switch is needed. `sudo` uses the system's normal authentication timeout and asks for a password when required. LocalMind does not read or save it. The password prompt is owned by Linux `sudo`, so LocalMind cannot restyle it as a branded popup. The LocalMind backend, chat, memory, and read-only inspection stay under the normal user account.
 
 ## Manual checks
 

@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import shutil
-import subprocess
-import sys
-import tempfile
+import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -144,109 +141,90 @@ def _image_generate(args: dict[str, Any], _approved: bool, _context: dict[str, A
     return {"status": "completed", "result": result}
 
 
-def _filesystem_target(context: dict[str, Any], value: str) -> Path:
+_PRIVATE_NAMES = {".git", ".ssh", ".gnupg", ".aws", ".config", ".local", ".codex",
+                  ".claude", ".gemini", ".venv", "node_modules", "__pycache__"}
+
+
+def _private_path(name: str) -> bool:
+    lower = name.lower()
+    return (lower in _PRIVATE_NAMES or lower.startswith((".env", ".netrc", ".npmrc", ".pypirc"))
+            or lower.endswith((".pem", ".key", ".p12", ".pfx", ".kdbx", ".db", ".sqlite", ".sqlite3"))
+            or any(term in lower for term in ("secret", "credential", "private_key")))
+
+
+def workspace_enabled(root: Path) -> bool:
+    protected_roots = ("/boot", "/dev", "/etc", "/proc", "/run", "/sys", "/usr", "/var/lib")
+    return (
+        root.is_absolute()
+        and len(root.parts) > 2
+        and root != Path.home().resolve()
+        and not any(root.is_relative_to(parent) for parent in protected_roots)
+        and not any(part == ".." or _private_path(part) for part in root.parts[1:])
+    )
+
+
+@contextmanager
+def _workspace_entry(context: dict[str, Any], value: str, *, directory: bool = False):
     root_value = context.get("workspace_path")
-    root = Path(root_value).expanduser().resolve() if isinstance(root_value, str) and root_value else Path.cwd()
-    requested = Path(value or ".").expanduser()
-    return (requested if requested.is_absolute() else root / requested).resolve(strict=False)
-
-
-def _root_file_operation(operation: str, target: Path, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Retry one fixed filesystem operation through the OS PolicyKit agent."""
-    executable = shutil.which("pkexec")
-    if not executable:
-        raise PermissionError(f"Administrator permission is required for {target}, but pkexec is unavailable.")
-    helper = Path(__file__).with_name("root_fs_helper.py")
+    if not root_value:
+        raise PermissionError("Select a project directory to use workspace tools.")
+    root = Path(root_value)
+    if not workspace_enabled(root):
+        raise PermissionError("Select a specific project directory.")
+    requested = Path(value)
     try:
-        result = subprocess.run([executable, sys.executable, str(helper), operation, str(target)],
-                                input=json.dumps(payload or {}), capture_output=True, text=True,
-                                timeout=180, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise PermissionError(f"OS authentication could not complete the requested access to {target}: {exc}") from exc
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip()
-        raise PermissionError(f"OS authentication or filesystem access failed for {target}: {detail or result.returncode}")
+        relative = requested.relative_to(root) if requested.is_absolute() else requested
+    except ValueError as exc:
+        raise PermissionError("The path is outside the selected workspace.") from exc
+    if any(part == ".." or _private_path(part) for part in relative.parts):
+        raise PermissionError("The path is outside the workspace or contains protected data.")
+
+    # Walk by directory descriptor so changing a path to a symlink mid-request
+    # cannot redirect the read. Nonblocking opens also avoid hanging on FIFOs.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    path = root / relative
+    descriptor = os.open("/", flags | os.O_DIRECTORY)
     try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("The privileged filesystem helper returned invalid data.") from exc
+        parts = path.parts[1:]
+        for index, part in enumerate(parts):
+            entry_flags = flags | (os.O_DIRECTORY if directory or index < len(parts) - 1 else 0)
+            child = os.open(part, entry_flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        if not directory and not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("Workspace reads require a regular text file.")
+        yield path, descriptor
+    finally:
+        os.close(descriptor)
 
 
 def _filesystem_list(args: dict[str, Any], _approved: bool, context: dict[str, Any]) -> dict[str, Any]:
-    target = _filesystem_target(context, args.get("path", "."))
-    if not target.is_dir():
-        if not target.exists():
-            raise ValueError(f"Path does not exist: {target}")
-        raise ValueError(f"Path is not a directory: {target}")
-    try:
-        entries = sorted(item.name + ("/" if item.is_dir() else "") for item in target.iterdir())[:1000]
-    except PermissionError:
-        result = _root_file_operation("list", target)
-        entries = result["entries"]
-    return {"status": "completed", "result": {"path": str(target), "entries": entries}}
-
-
-def _filesystem_read(args: dict[str, Any], _approved: bool, context: dict[str, Any]) -> dict[str, Any]:
-    target = _filesystem_target(context, args["path"])
-    offset = int(args.get("offset", 0))
-    limit = int(args.get("limit", 48_000))
-    if offset < 0 or limit < 1 or limit > 64_000:
-        raise ValueError("Use a nonnegative offset and a read limit from 1 to 64,000 bytes.")
-    byte_count: int | None = None
-    privileged_truncated: bool | None = None
-    try:
-        with target.open("rb") as stream:
-            stream.seek(offset)
-            data = stream.read(limit + 1)
-    except PermissionError:
-        result = _root_file_operation("read", target, {"offset": offset, "limit": limit})
-        data = result["data"].encode("utf-8")
-        byte_count = int(result.get("byte_count", len(data)))
-        privileged_truncated = bool(result.get("truncated"))
-    if b"\0" in data[:4096]:
-        raise ValueError("Binary files can be listed but cannot be rendered as text.")
-    truncated = privileged_truncated if privileged_truncated is not None else len(data) > limit
-    content = data[:limit].decode("utf-8", errors="replace")
+    with _workspace_entry(context, args.get("path", "."), directory=True) as (target, fd):
+        with os.scandir(fd) as entries:
+            names = []
+            for entry in entries:
+                if entry.is_symlink() or _private_path(entry.name):
+                    continue
+                names.append(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else ""))
+                if len(names) == 81:
+                    break
     return {"status": "completed", "result": {
-        "path": str(target), "offset": offset, "content": content,
-        "next_offset": offset + (byte_count if byte_count is not None else len(data[:limit])) if truncated else None,
+        "path": str(target), "entries": sorted(names[:80]), "truncated": len(names) > 80,
     }}
 
 
-def _filesystem_write(args: dict[str, Any], _approved: bool, context: dict[str, Any]) -> dict[str, Any]:
-    target = _filesystem_target(context, args["path"])
-    content = args["content"]
-    if target.exists() and target.is_dir():
-        raise ValueError(f"Cannot write file content to a directory: {target}")
-    temporary: Path | None = None
-    try:
-        if args.get("create_parents", True):
-            target.parent.mkdir(parents=True, exist_ok=True)
-        elif not target.parent.is_dir():
-            raise ValueError(f"Parent directory does not exist: {target.parent}")
-        mode = target.stat().st_mode & 0o777 if target.exists() else 0o644
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent,
-                                         prefix=f".{target.name}.", suffix=".localmind-tmp",
-                                         delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, mode)
-        os.replace(temporary, target)
-    except PermissionError:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-        result = _root_file_operation("write", target, {
-            "content": content, "create_parents": args.get("create_parents", True),
-        })
-        return {"status": "completed", "result": {"path": str(target), "written": result["written"],
-                                                          "elevated": True}}
-    return {"status": "completed", "result": {"path": str(target), "written": True,
-                                                      "elevated": False}}
+def _filesystem_read(args: dict[str, Any], _approved: bool, context: dict[str, Any]) -> dict[str, Any]:
+    offset = args.get("offset", 0)
+    limit = args.get("limit", 4000)
+    with _workspace_entry(context, args["path"]) as (target, fd):
+        data = os.pread(fd, limit + 1, offset)
+    if b"\0" in data:
+        raise ValueError("Workspace reads require a regular text file.")
+    content, _ = system.trust_layer.redact_secrets(data[:limit].decode("utf-8", errors="replace"))
+    return {"status": "completed", "result": {
+        "path": str(target), "offset": offset, "content": content,
+        "next_offset": offset + limit if len(data) > limit else None,
+    }}
 
 
 _SPECS = {
@@ -286,43 +264,34 @@ _SPECS = {
         "allow", ("coding",), _workspace_search,
     ),
     "workspace.list": ToolSpec(
-        "workspace.list", "List any readable local filesystem directory using an absolute path or path relative to the active workspace.",
+        "workspace.list", "List up to 80 entries in the selected project directory.",
         {"type": "object", "properties": {
             "path": {"type": "string", "minLength": 1, "maxLength": 4096},
         }, "required": ["path"], "additionalProperties": False},
         "allow", ("coding",), _filesystem_list,
     ),
     "workspace.read": ToolSpec(
-        "workspace.read", "Read a text file anywhere on the local filesystem, in bounded chunks; administrator paths use the system authentication agent.",
+        "workspace.read", "Read a bounded section of a text file inside the selected project directory.",
         {"type": "object", "properties": {
             "path": {"type": "string", "minLength": 1, "maxLength": 4096},
             "offset": {"type": "integer", "minimum": 0},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 64000},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 6000},
         }, "required": ["path"], "additionalProperties": False},
         "allow", ("coding",), _filesystem_read,
     ),
-    "filesystem.write": ToolSpec(
-        "filesystem.write", "Create or overwrite a local file at an absolute path or workspace-relative path. Creates parents by default; system-protected paths request OS administrator authentication.",
-        {"type": "object", "properties": {
-            "path": {"type": "string", "minLength": 1, "maxLength": 4096},
-            "content": {"type": "string", "maxLength": 2000000},
-            "create_parents": {"type": "boolean"},
-        }, "required": ["path", "content"], "additionalProperties": False},
-        "allow", ("coding",), _filesystem_write,
-    ),
     "filesystem.list": ToolSpec(
-        "filesystem.list", "List any local filesystem directory, including hidden entries, using an absolute or workspace-relative path.",
+        "filesystem.list", "List up to 80 entries in the selected project directory. Use a project-relative path.",
         {"type": "object", "properties": {
             "path": {"type": "string", "minLength": 1, "maxLength": 4096},
         }, "required": ["path"], "additionalProperties": False},
         "allow", ("coding",), _filesystem_list,
     ),
     "filesystem.read": ToolSpec(
-        "filesystem.read", "Read any local text file in bounded chunks, including hidden files; administrator paths use the system authentication agent.",
+        "filesystem.read", "Read a text file inside the selected project. Use the next_offset to continue a partial read.",
         {"type": "object", "properties": {
             "path": {"type": "string", "minLength": 1, "maxLength": 4096},
             "offset": {"type": "integer", "minimum": 0},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 64000},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 6000},
         }, "required": ["path"], "additionalProperties": False},
         "allow", ("coding",), _filesystem_read,
     ),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import time
 from typing import Any
 
@@ -50,6 +51,38 @@ def has_workspace(scope: str) -> bool:
     found = conn.execute("SELECT 1 FROM jarvis_index_chunks WHERE workspace_id=? LIMIT 1", (scope,)).fetchone()
     conn.close()
     return found is not None
+
+
+def match_text(scope: str, query: str, limit: int = 3) -> list[dict[str, Any]]:
+    """Find indexed code by identifier without loading the embedding model."""
+    common = {"about", "check", "could", "does", "from", "have", "please", "project",
+              "show", "that", "the", "this", "what", "where", "which", "with", "would"}
+    terms = list(dict.fromkeys(
+        term.strip("./-") for term in re.findall(r"[a-z0-9_][a-z0-9_./-]{2,}", query.lower())
+        if term.strip("./-") not in common
+    ))[:16]
+    if not terms:
+        return []
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            "SELECT relative_path, chunk_index, content FROM jarvis_index_chunks "
+            "WHERE workspace_id=? ORDER BY updated_at DESC LIMIT 1000", (scope,),
+        ).fetchall()
+    finally:
+        conn.close()
+    ranked = []
+    for row in rows:
+        path, text = row["relative_path"], row["content"]
+        lower_path, lower_text = path.lower(), text.lower()
+        score = sum(3 * (term in lower_path) + (term in lower_text) for term in terms)
+        if score:
+            start = max(0, min((lower_text.find(term) for term in terms if term in lower_text),
+                               default=0) - 120)
+            ranked.append((score, {"path": path, "chunk": row["chunk_index"],
+                                   "text": text[start:start + 900]}))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [match for _, match in ranked[:limit]]
 
 
 def search(scope: str, query_vector: list[float], limit: int = 5) -> list[dict[str, Any]]:

@@ -3,7 +3,12 @@ set -euo pipefail
 
 repo_url="${LOCALMIND_REPOSITORY:-https://github.com/ravindran-dev/localmind.git}"
 ref="${LOCALMIND_REF:-main}"
-install_dir="${LOCALMIND_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/localmind}"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/localmind"
+default_install_dir="$data_dir/app"
+if [[ -d "$data_dir/.git" ]]; then
+  default_install_dir="$data_dir"
+fi
+install_dir="${LOCALMIND_INSTALL_DIR:-$default_install_dir}"
 
 command -v git >/dev/null 2>&1 || { echo "Install git first (Arch: sudo pacman -S git)." >&2; exit 1; }
 command -v uv >/dev/null 2>&1 || { echo "Install uv first (Arch: sudo pacman -S uv)." >&2; exit 1; }

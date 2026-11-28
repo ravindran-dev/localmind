@@ -7,7 +7,9 @@ clone the release checkout and install its pinned Python environment and native
 user launcher:
 
 ```bash
-git clone --depth 1 https://github.com/ravindran-dev/localmind.git "$HOME/.local/share/localmind" && bash "$HOME/.local/share/localmind/install.sh"
+app_dir="${XDG_DATA_HOME:-$HOME/.local/share}/localmind/app"
+git clone --depth 1 https://github.com/ravindran-dev/localmind.git "$app_dir"
+LOCALMIND_INSTALL_DIR="$app_dir" bash "$app_dir/install.sh"
 ```
 
 The installer builds the small native `localmind` launcher and links `@jarvis`
@@ -33,7 +35,8 @@ Set `LOCALMIND_INSTALL_DIR` to install into a different path. Existing checkout
 changes are preserved: the installer refuses to update a dirty checkout and
 asks you to choose another install directory. `LOCALMIND_REF` selects a Git
 branch or tag. The background API listens on loopback `127.0.0.1:8420`; Ollama
-stays on loopback `127.0.0.1:11434`.
+stays on loopback `127.0.0.1:11434`. The private SQLite database lives next to
+the app directory in `${XDG_DATA_HOME:-$HOME/.local/share}/localmind`.
 
 ## SDK
 

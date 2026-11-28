@@ -33,16 +33,33 @@ See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rule
 # LocalMind JARVIS
 
 JARVIS is LocalMind's terminal assistant and agent runtime. Install the
-loopback-only terminal stack with Git, `uv`, and stable Rust already available:
+loopback-only terminal stack with Git, `uv`, stable Rust, and a local Ollama service available:
 
 ```bash
-git clone --depth 1 https://github.com/ravindran-dev/localmind.git "$HOME/.local/share/localmind" && bash "$HOME/.local/share/localmind/install.sh"
+app_dir="${XDG_DATA_HOME:-$HOME/.local/share}/localmind/app"
+git clone --depth 1 https://github.com/ravindran-dev/localmind.git "$app_dir"
+LOCALMIND_INSTALL_DIR="$app_dir" bash "$app_dir/install.sh"
 ```
 
 Open a new terminal and run `@jarvis`. The installer builds a native `localmind`
 launcher and links `@jarvis` to it. For terminal animation and color details,
 agent events, the SDK, and update instructions, see
 [`docs/setup/sdk-and-installation.md`](docs/setup/sdk-and-installation.md).
+
+On Nizho, run LocalMind as your user and keep its app checkout, database, and
+generated projects in writable user directories. JARVIS uses the published
+Nizho bootc status for update questions and distinguishes the observed host
+from a Nizho target named in a request. For example:
+
+```bash
+@jarvis "Create a GUI calculator for Nizho OS with keyboard input and divide-by-zero handling"
+```
+
+A direct app build creates a fresh project directory. The standard calculator
+uses a tested Qt Quick template with keyboard input, decimals, and
+divide-by-zero handling. Use a project's directory for read-only workspace
+questions and review generated repository patches before applying them to a
+detached worktree.
 
 The Rust system-monitor project in `~/Jarvis` forwards `jarvis` and
 `jarvis assistant ...` into this same session/runtime; `jarvis monitor` keeps

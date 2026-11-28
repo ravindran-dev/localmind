@@ -53,6 +53,7 @@ class ExecutionConfig(BaseModel):
     max_concurrent_generations: int = Field(ge=1, le=1)
     request_timeout_seconds: int = Field(default=300, ge=1, le=1800)
     model_keep_alive: str = "5m"
+    vision_model: str = "general"
     allow_cloud_fallback: bool = False
     require_local_runtime: bool
 
@@ -372,36 +373,59 @@ class ModelRuntimeManager:
         fitted = [dict(m) for m in messages]
 
         def total() -> int:
-            return sum(cls._estimate_tokens(str(m.get("content") or "")) for m in fitted)
+            return sum(
+                cls._estimate_tokens(str(message.get("content") or ""))
+                + (cls._estimate_tokens(json.dumps(message["tool_calls"]))
+                   if message.get("tool_calls") else 0)
+                for message in fitted
+            )
 
         report = {"budgetTokens": budget, "estimatedTokens": total(), "droppedTurns": 0, "trimmed": []}
         if report["estimatedTokens"] <= budget:
             return fitted, report
-        # 1. Drop the oldest conversational turns, keeping system + latest user turn.
+
+        def latest_user() -> int:
+            return next((i for i in range(len(fitted) - 1, -1, -1)
+                         if fitted[i].get("role") == "user"), len(fitted) - 1)
+
+        # Drop old conversation turns as units and keep the current request.
         while total() > budget:
-            idx = next(
-                (i for i, m in enumerate(fitted[:-1]) if m.get("role") != "system"), None
-            )
-            if idx is None:
+            user = latest_user()
+            first = next((i for i, m in enumerate(fitted[:user]) if m.get("role") != "system"), None)
+            if first is None:
                 break
-            fitted.pop(idx)
-            report["droppedTurns"] += 1
-        # 2. Trim the largest system message (evidence/memory dumps live there).
-        if total() > budget:
-            systems = [i for i, m in enumerate(fitted) if m.get("role") == "system"]
-            if systems:
-                big = max(systems, key=lambda i: len(str(fitted[i].get("content") or "")))
-                others = total() - cls._estimate_tokens(str(fitted[big].get("content") or ""))
-                allowed = max(256, budget - others)
-                fitted[big]["content"] = cls._truncate_middle(str(fitted[big]["content"]), allowed)
-                report["trimmed"].append("system")
-        # 3. Last resort: trim the final user message.
-        if total() > budget and fitted:
-            others = total() - cls._estimate_tokens(str(fitted[-1].get("content") or ""))
-            fitted[-1]["content"] = cls._truncate_middle(
-                str(fitted[-1].get("content") or ""), max(256, budget - others)
-            )
-            report["trimmed"].append("latest_message")
+            end = next((i for i in range(first + 1, user)
+                        if fitted[i].get("role") in {"user", "system"}), user)
+            del fitted[first:end]
+            report["droppedTurns"] += end - first
+
+        # Drop older tool batches as units to keep calls and replies paired.
+        while total() > budget:
+            rounds = [i for i in range(latest_user() + 1, len(fitted))
+                      if fitted[i].get("tool_calls")]
+            if len(rounds) <= 1:
+                break
+            start, end = rounds[:2]
+            del fitted[start:end]
+            report["droppedTurns"] += end - start
+
+        # Keep instructions above supplemental context and retain the newest
+        # tool reply even if its contents need clipping.
+        for role in ("system", "tool", "user"):
+            candidates = [i for i, message in enumerate(fitted) if message.get("role") == role]
+            for index in sorted(candidates, key=lambda i: len(str(fitted[i].get("content") or "")),
+                                reverse=True):
+                overflow = total() - budget
+                if overflow <= 0:
+                    break
+                content = str(fitted[index].get("content") or "")
+                tokens = cls._estimate_tokens(content)
+                allowed = max(256 if role in {"system", "user"} else 96, tokens - overflow)
+                if allowed < tokens:
+                    fitted[index]["content"] = cls._truncate_middle(content, allowed)
+                    label = "latest_message" if role == "user" else role
+                    if label not in report["trimmed"]:
+                        report["trimmed"].append(label)
         report["estimatedTokens"] = total()
         return fitted, report
 
@@ -427,7 +451,8 @@ class ModelRuntimeManager:
         expansion = scale_cfg.predict_expansion if think_on else 0
         num_ctx = self._context_length()
         predict_tokens = max(1, min(int(max_tokens) + expansion, 8192, num_ctx // 2))
-        fitted, report = self.fit_messages(messages, num_ctx, predict_tokens)
+        schema_tokens = self._estimate_tokens(json.dumps(tools)) if tools else 0
+        fitted, report = self.fit_messages(messages, num_ctx, predict_tokens + schema_tokens)
         effective_temp = (
             scale_cfg.temperature_override
             if scale_cfg.temperature_override is not None and think_on

@@ -38,5 +38,6 @@ execution:
   max_concurrent_generations: 1
   request_timeout_seconds: 300
   model_keep_alive: 30m
+  vision_model: general
   allow_cloud_fallback: false
   require_local_runtime: true

@@ -28,13 +28,14 @@ def read() -> str:
         raise RuntimeError(f"Could not read JARVIS memory: {exc}") from exc
 
 
-def context(limit: int = 12_000) -> str:
-    if not MEMORY_PATH.exists():
+def context(limit: int = 1200) -> str:
+    """Only explicit user notes are shared across sessions."""
+    _, marker, sections = read().partition("\n## User notes")
+    if not marker:
         return ""
-    content = read()
-    prefix, marker, conversations = content.partition("## Recent conversations")
-    selected = prefix[-6000:] + ("## Recent conversations" + conversations[-6000:] if marker else "")
-    return selected[-limit:]
+    notes = sections.split("\n## ", 1)[0].strip()
+    safe, _ = trust_layer.redact_secrets(notes)
+    return safe[-limit:]
 
 
 def _bounded(content: str) -> str:

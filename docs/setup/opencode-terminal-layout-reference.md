@@ -105,7 +105,7 @@ The internal integration follows the same separations used by OpenCode's agent a
 | Tool trace | Tool IDs, agent identity, session ID, and result status are written to the local audit log. Streaming chat can emit a `tool_request` event. |
 | Client surfaces | The CLI, desktop JARVIS view, Agents & Graphs view, and Python SDK all consume the same registry. |
 
-The current built-in registry includes `system.inspect`, `filesystem.list`, `filesystem.read`, `filesystem.write`, `workspace.search`, `image.generate`, and `package.install`. The language model does not receive arbitrary shell execution. The graph routes recognized package-install intents to the package tool directly, avoiding a general-model turn; the tool itself only prepares a plan until the user approves it.
+The current built-in registry includes `system.inspect`, `filesystem.list`, `filesystem.read`, `workspace.search`, `image.generate`, and `package.install`. The language model does not receive arbitrary shell execution. The graph routes recognized package-install intents to the package tool directly, avoiding a general-model turn; the tool itself only prepares a plan until the user approves it.
 
 ## Source references
 

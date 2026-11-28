@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -12,36 +13,25 @@ DB_PATH = _explicit_db or str(_data_home / "localmind.db")
 
 
 def _migrate_legacy_db() -> None:
-    """Move runtime persistence out of the source tree while preserving app state."""
+    """Copy legacy persistence to the private runtime location without rewriting the source."""
     if _explicit_db or not _legacy_db.is_file() or Path(DB_PATH).exists():
         return
     target = Path(DB_PATH)
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = target.with_name(f"{target.name}.{os.getpid()}.migrating")
     try:
-        with sqlite3.connect(_legacy_db) as source, sqlite3.connect(temporary) as destination:
+        with (
+            closing(sqlite3.connect(_legacy_db.as_uri() + "?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(temporary)) as destination,
+        ):
             source.backup(destination)
         os.chmod(temporary, 0o600)
-        os.replace(temporary, target)
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            pass
     finally:
         temporary.unlink(missing_ok=True)
-
-    # The complete legacy database is preserved at the private target. Remove only JARVIS
-    # conversations, retrieval text, checkpoints, and approval paths from the tracked copy.
-    with sqlite3.connect(_legacy_db) as legacy:
-        tables = {row[0] for row in legacy.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if "jarvis_messages" in tables:
-            legacy.execute("DELETE FROM jarvis_messages")
-        if "jarvis_sessions" in tables:
-            legacy.execute("DELETE FROM jarvis_sessions")
-        if "jarvis_index_chunks" in tables:
-            legacy.execute("DELETE FROM jarvis_index_chunks")
-        if "checkpoints" in tables:
-            legacy.execute("DELETE FROM checkpoints")
-        if "writes" in tables:
-            legacy.execute("DELETE FROM writes")
-        if "audit_logs" in tables:
-            legacy.execute("DELETE FROM audit_logs WHERE action LIKE 'coding_patch_%'")
 
 
 _migrate_legacy_db()

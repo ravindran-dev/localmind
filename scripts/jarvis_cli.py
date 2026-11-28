@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -14,12 +15,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -187,6 +190,8 @@ def repository_context(prompt: str = "") -> str:
         root = Path(root_result.stdout.strip()).resolve() if root_result.returncode == 0 else cwd
     except (OSError, subprocess.SubprocessError):
         root = cwd
+    if root in {Path("/"), Path.home().resolve()}:
+        return git_context()
     chunks = [git_context()]
     try:
         listing = subprocess.run(["rg", "--files", "--hidden", "--glob", "!.git/**", "--glob", "!node_modules/**",
@@ -261,7 +266,18 @@ def package_install_request(prompt: str) -> str | None:
 
 
 def is_install_request(prompt: str) -> bool:
-    return bool(re.match(r"\s*(?:(?:please|can you|could you)\s+)?(?:install|add|set\s+up)\b", prompt, re.I))
+    if names_nizho_target(prompt):
+        return False
+    action = re.match(r"\s*(?:(?:please|can you|could you)\s+)?(install|add|set\s+up)\b", prompt, re.I)
+    if not action:
+        return False
+    return action[1].lower() == "install" or bool(
+        re.search(r"\b(?:dependencies|dependency|packages|package|archon)\b", prompt[action.end():], re.I)
+    )
+
+
+def names_nizho_target(prompt: str) -> bool:
+    return bool(re.search(r"\b(?:on|for)\s+nizho\b", prompt, re.I))
 
 
 def dependency_evidence() -> tuple[Path, str]:
@@ -661,6 +677,9 @@ def build_in_worktree(prompt: str) -> dict[str, Any] | None:
     status = git_run(root, "status", "--porcelain=v1", "--untracked-files=all")
     if status.returncode or status.stdout.strip():
         raise RuntimeError("Build mode needs a clean Git worktree so the isolated branch starts from an exact, reviewable baseline. Use @jarvis plan/review while local changes are present.")
+    baseline = git_run(root, "rev-parse", "--verify", "HEAD")
+    if baseline.returncode:
+        raise RuntimeError("Build mode requires at least one commit in the selected repository.")
     context = repository_context(prompt)
     instruction = (
         "Implement the requested change by returning ONLY a valid `git diff --no-index` style unified patch "
@@ -684,14 +703,11 @@ def build_in_worktree(prompt: str) -> dict[str, Any] | None:
                                                    "model": result.get("model"), "reason": str(exc)}})
         print(draft)
         raise RuntimeError(str(exc)) from exc
-    branch = git_run(root, "rev-parse", "--verify", "HEAD")
-    if branch.returncode:
-        raise RuntimeError("Build mode requires at least one commit in the selected repository.")
     short = hashlib.sha256((str(root) + str(time.time_ns())).encode()).hexdigest()[:10]
     worktree = STATE / "worktrees" / f"{root.name}-{short}"
     digest = hashlib.sha256(patch.encode()).hexdigest()
     worktree.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    created = git_run(root, "worktree", "add", "--detach", str(worktree), "HEAD")
+    created = git_run(root, "worktree", "add", "--detach", str(worktree), baseline.stdout.strip())
     if created.returncode:
         raise RuntimeError("Could not create isolated worktree: " + created.stderr[-1000:])
     checked = git_run(worktree, "apply", "--check", "--whitespace=error", "-", input_text=patch)
@@ -728,31 +744,22 @@ def build_in_worktree(prompt: str) -> dict[str, Any] | None:
             "files": [new for _, new in re.findall(r"^diff --git a/(.+?) b/(.+?)$", patch, re.M)]}
 
 
-def create_project(prompt: str) -> dict[str, Any] | int | None:
-    """Create a new, non-overwriting project when there is no clean Git repo to patch."""
-    cwd = Path.cwd().resolve()
-    root_result = git_run(cwd, "rev-parse", "--show-toplevel")
-    if root_result.returncode == 0:
-        root = Path(root_result.stdout.strip()).resolve()
-        status = git_run(root, "status", "--porcelain=v1", "--untracked-files=all")
-        if status.returncode == 0 and not status.stdout.strip():
-            return build_in_worktree(prompt)
+def uses_standard_calculator(prompt: str) -> bool:
+    """Recognize the supported single-window calculator without discarding extra requirements."""
+    prefix = BUILD_PREFIX.match(prompt)
+    if not prefix:
+        return False
+    subject = prompt[prefix.end():].strip()
+    layout = re.fullmatch(
+        r"(?:(?:a|an|the)\s+)?(?:(?:basic|simple|compact|native)\s+)?(?:gui|desktop)\s+calculator"
+        r"(?:\s+(?:app|application))?(?:\s+for\s+(?:nizho(?: os)?|arch linux|(?:this|the current) system))?"
+        r"(?:\s+using\s+qt quick)?(?:\s+with\s+keyboard input and (?:divide|division)[ -]by[ -]zero handling)?[.!]?",
+        subject, re.I,
+    )
+    return bool(layout and (names_nizho_target(subject) or shutil.which("qml6") or shutil.which("qml-qt6")))
 
-    # New projects are emitted as a bounded JSON file set, validated, then
-    # written into a fresh child directory. No generated code is executed.
-    subject = re.sub(r"^\s*(?:(?:please|can you|could you)\s+)?(?:develop|create|build|make|write|implement)\s+(?:me\s+)?",
-                     "", prompt, flags=re.I)
-    subject = re.split(r"\b(?:for arch linux|for linux|on arch|using archon)\b", subject,
-                       maxsplit=1, flags=re.I)[0]
-    words = [word for word in re.findall(r"[a-z0-9]+", subject.lower())
-             if word not in {"a", "an", "the", "for", "my"}][:5]
-    slug = "-".join(words) or "jarvis-project"
-    target = cwd / slug
-    suffix = 2
-    while target.exists():
-        target = cwd / f"{slug}-{suffix}"
-        suffix += 1
 
+def generate_project_files(prompt: str) -> tuple[Any, str]:
     progress = AgentProgress("Building project files with the local coding model")
     progress.start()
     try:
@@ -764,13 +771,14 @@ def create_project(prompt: str) -> dict[str, Any] | int | None:
                     "Return JSON matching the requested schema. Include all source files and a concise README. "
                     "Every file path must be relative to the project root (for example calculator.py); never "
                     "return an absolute path."
-                    "Prefer a self-contained application and standard-library dependencies. If a genuine Arch "
-                    "system package is required, list its exact lowercase Arch package name in packages; do not "
-                    "list Python/npm libraries there. Never include install scripts, shell commands, secrets, "
-                    "or claims that you installed or ran anything."
+                    "Use host and target facts to choose a small, suitable stack. "
+                    "For a GUI include keyboard input, accessible controls, and launch instructions. "
+                    "For a calculator handle invalid input and division by zero and never evaluate raw user input as code. "
+                    "Leave packages empty unless the target is explicitly Arch and an exact Arch package is needed. "
+                    "Document other runtime dependencies in the README. Do not include install scripts or claim you ran anything."
                 ),
                 "session_id": str(uuid.uuid4()), "mode": "code", "stream": False,
-                "max_tokens": 3072,
+                "reasoning_scale": "off", "max_tokens": 3072,
                 "response_format": {
                     "type": "object",
                     "properties": {
@@ -787,14 +795,55 @@ def create_project(prompt: str) -> dict[str, Any] | int | None:
     finally:
         progress.finish()
     try:
-        payload = json.loads(result.get("response", ""))
+        return json.loads(result.get("response", "")), str(result.get("model") or "local coding model")
     except (TypeError, json.JSONDecodeError) as exc:
         raise RuntimeError("The coding model returned invalid project data; no files were created.") from exc
+
+
+def create_project(prompt: str) -> dict[str, Any] | int | None:
+    """Create a new, non-overwriting project when there is no clean Git repo to patch."""
+    cwd = Path.cwd().resolve()
+    root_result = git_run(cwd, "rev-parse", "--show-toplevel")
+    if root_result.returncode == 0 and not is_software_build_request(prompt):
+        return build_in_worktree(prompt)
+
+    # New projects are emitted as a bounded JSON file set, validated, then
+    # written into a fresh child directory. No generated code is executed.
+    subject = BUILD_PREFIX.sub("", prompt, count=1)
+    subject = re.split(r"\b(?:for arch linux|for linux|on arch|using archon|(?:for|on) nizho(?: os)?)\b", subject,
+                       maxsplit=1, flags=re.I)[0]
+    words = [word for word in re.findall(r"[a-z0-9]+", subject.lower())
+             if word not in {"a", "an", "the", "for", "my"}][:5]
+    slug = "-".join(words) or "jarvis-project"
+    target = cwd / slug
+    suffix = 2
+    while target.exists():
+        target = cwd / f"{slug}-{suffix}"
+        suffix += 1
+
+    if uses_standard_calculator(prompt):
+        payload = {"files": [
+            {"path": "Main.qml", "content": (ROOT / "scripts/templates/nizho-calculator.qml").read_text(encoding="utf-8")},
+            {"path": "README.md", "content": (
+                "# Calculator\n\n"
+                "A Qt 6 / Qt Quick desktop calculator. Use the keypad or type digits, a decimal point, "
+                "and +, -, *, or /. Enter evaluates, Escape clears, and Backspace removes a digit.\n\n"
+                "Run this from the project directory with a Qt 6 QML runner and Qt Quick Controls:\n\n"
+                "```sh\nqml6 Main.qml\n```\n\n"
+                "Use the Qt 6 `qml` executable if your distribution ships it under that name. "
+                "On Nizho, supply Qt runtime requirements through the image or user-space packaging.\n"
+            )},
+        ]}
+        model = "LocalMind Qt Quick template"
+    else:
+        payload, model = generate_project_files(prompt)
     files = payload.get("files") if isinstance(payload, dict) else None
     packages = payload.get("packages", []) if isinstance(payload, dict) else []
     if not isinstance(files, list) or not files or len(files) > 8 or not isinstance(packages, list):
         raise RuntimeError("The coding model returned an incomplete project; no files were created.")
     validated: list[tuple[Path, str]] = []
+    seen: set[Path] = set()
+    calculator = bool(re.search(r"\bcalculator\b", prompt, re.I))
     total = 0
     for item in files:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not isinstance(item.get("content"), str):
@@ -813,6 +862,27 @@ def create_project(prompt: str) -> dict[str, Any] | int | None:
                 or any(part in {".git", ".ssh", ".env"} or part.startswith(".env") for part in relative.parts)
                 or len(content.encode("utf-8")) > 48_000):
             raise RuntimeError(f"Unsafe or oversized project file {item['path']}; no project was created.")
+        if relative in seen:
+            raise RuntimeError(f"The model repeated the path {relative}; no files were created.")
+        seen.add(relative)
+        evaluates_input = False
+        if relative.suffix == ".py":
+            try:
+                tree = ast.parse(content, filename=str(relative))
+            except (SyntaxError, ValueError) as exc:
+                raise RuntimeError(f"Invalid Python in {relative}; no files were created: {exc}") from exc
+            evaluates_input = calculator and any(
+                isinstance(node, ast.Call) and (
+                    isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec"}
+                    or isinstance(node.func, ast.Attribute) and node.func.attr in {"eval", "exec"}
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "builtins"
+                )
+                for node in ast.walk(tree)
+            )
+        elif calculator and relative.suffix in {".qml", ".js", ".jsx", ".ts", ".tsx", ".html"}:
+            evaluates_input = bool(re.search(r"\b(?:eval|Function)\s*\(", content))
+        if evaluates_input:
+            raise RuntimeError(f"{relative} evaluates input as code; no files were created.")
         total += len(content.encode("utf-8"))
         if total > 96_000:
             raise RuntimeError("The generated project exceeded the 96 KB limit; no files were created.")
@@ -839,14 +909,14 @@ def create_project(prompt: str) -> dict[str, Any] | int | None:
             shutil.rmtree(target, ignore_errors=True)
         raise RuntimeError(f"Could not safely create project files: {exc}") from exc
 
-    print(f"\nJARVIS · PROJECT CREATED\nLocation: {target}\nFiles: {len(validated)}\nModel: {result.get('model', 'local coding model')}")
+    print(f"\nJARVIS · PROJECT CREATED\nLocation: {target}\nFiles: {len(validated)}\nSource: {model}")
     for relative, _ in validated:
         print(f"  · {relative.as_posix()}")
     print("Generated files were not executed.")
     artifact = {"kind": "project", "path": str(target),
                 "files": [relative.as_posix() for relative, _ in validated],
                 "packages": packages}
-    if packages and re.search(r"\b(?:install|dependencies|packages|deps)\b", prompt, re.I):
+    if packages and not re.search(r"\bnizho\b", prompt, re.I) and re.search(r"\binstall\b", prompt, re.I):
         artifact["install_exit_code"] = install_with_archon(
             packages, analysis="Packages declared by the generated project.",
             workspace=str(target), agent_id="package_manager")
@@ -854,8 +924,57 @@ def create_project(prompt: str) -> dict[str, Any] | int | None:
     if packages:
         print("System dependencies identified: " + ", ".join(packages) + ". Use /install to review an Archon plan.")
     else:
-        print("No Arch system packages were required by the generated project.")
+        print("See the project README for runtime requirements.")
     return artifact
+
+
+def qt_quick_runner() -> str:
+    for name in ("qml6", "qml-qt6", "/usr/lib64/qt6/bin/qml", "/usr/lib/qt6/bin/qml"):
+        if executable := shutil.which(name):
+            return executable
+    raise RuntimeError("A Qt 6 QML runner is required to open this application.")
+
+
+def desktop_calculator_paths() -> tuple[Path, Path]:
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return (
+        data / "localmind/apps/calculator/Main.qml",
+        data / "applications/org.localmind.Calculator.desktop",
+    )
+
+
+def install_desktop_calculator() -> tuple[Path, Path]:
+    """Register the bundled calculator in the current user's desktop menu."""
+    entry, launcher = desktop_calculator_paths()
+    runner = qt_quick_runner()
+
+    def quote_exec(value: str) -> str:
+        if any(ord(char) < 32 for char in value):
+            raise ValueError("The calculator path contains an unsupported control character.")
+        # Desktop entries apply string unescaping before parsing Exec arguments.
+        escaped = re.sub(r'([\\"\x60$])', r'\\\1', value).replace("%", "%%").replace("\\", "\\\\")
+        return '"' + escaped + '"'
+
+    desktop = (
+        "[Desktop Entry]\nType=Application\nName=LocalMind Calculator\n"
+        "Comment=Open the LocalMind desktop calculator\nIcon=accessories-calculator\n"
+        f"Exec={quote_exec(runner)} {quote_exec(str(entry))}\n"
+        "Terminal=false\nCategories=Utility;Calculator;\n"
+    )
+    files = ((entry, (ROOT / "scripts/templates/nizho-calculator.qml").read_text(encoding="utf-8")),
+             (launcher, desktop))
+    for path, text in files:
+        if path.is_symlink() or path.exists() and path.read_text(encoding="utf-8") != text:
+            raise RuntimeError(f"An existing file would be overwritten: {path}")
+    for path, text in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(text)
+        except FileExistsError:
+            if path.is_symlink() or path.read_text(encoding="utf-8") != text:
+                raise RuntimeError(f"An existing file would be overwritten: {path}") from None
+    return entry, launcher
 
 
 def find_recent_project(workspace: str | Path | None = None) -> dict[str, Any] | None:
@@ -882,7 +1001,7 @@ def find_recent_project(workspace: str | Path | None = None) -> dict[str, Any] |
                     dirs[:] = []
                 for name in files:
                     path = current / name
-                    if path.suffix.lower() in {".py", ".rs", ".js", ".ts", ".tsx", ".html", ".css", ".md", ".toml", ".json"}:
+                    if path.suffix.lower() in {".py", ".qml", ".rs", ".js", ".ts", ".tsx", ".html", ".css", ".md", ".toml", ".json"}:
                         names.append(path.relative_to(child).as_posix())
                         latest = max(latest, path.stat().st_mtime)
                         if len(names) >= 80:
@@ -891,7 +1010,7 @@ def find_recent_project(workspace: str | Path | None = None) -> dict[str, Any] |
                     break
         except OSError:
             continue
-        source = [name for name in names if Path(name).suffix.lower() in {".py", ".rs", ".js", ".ts", ".tsx", ".html"}]
+        source = [name for name in names if Path(name).suffix.lower() in {".py", ".qml", ".rs", ".js", ".ts", ".tsx", ".html"}]
         if source:
             candidates.append((latest, child, sorted(names)))
     if not candidates:
@@ -919,7 +1038,7 @@ def describe_project_artifact(artifact: dict[str, Any], *, review: bool = False)
                 break
     lines = [f"Project folder: {path}", "Files:"]
     lines.extend(f"  · {name}" for name in files[:80])
-    code = next((str(name) for name in files if Path(str(name)).suffix.lower() in {".py", ".js", ".ts", ".tsx", ".rs"}), None)
+    code = next((str(name) for name in files if Path(str(name)).suffix.lower() in {".py", ".qml", ".js", ".ts", ".tsx", ".rs"}), None)
     if code:
         lines.append(f"Open to review: {path / code}")
         if Path(code).suffix.lower() == ".py" and review:
@@ -1004,15 +1123,16 @@ def run_approved_test(selection: str | None = None) -> int:
         return 124
 
 
-def execute_command(argv: list[str], *, requested_by: str = "JARVIS Terminal") -> int:
+def execute_command(argv: list[str], *, requested_by: str = "JARVIS Terminal",
+                    confirm: bool = False, captured: list[str] | None = None) -> int:
     """Run a user-requested argv vector as root; sudo owns password prompting."""
     if not argv or not argv[0].strip():
         raise RuntimeError("Usage: @jarvis run COMMAND [ARG ...]")
     if any("\x00" in part for part in argv):
         raise RuntimeError("Command arguments cannot contain NUL bytes.")
     executable = Path(argv[0]).name.lower()
-    if executable in {"sudo", "doas", "su"}:
-        raise RuntimeError("Do not nest privilege tools. JARVIS runs requested commands through sudo automatically.")
+    if executable in {"sudo", "doas", "su", "pkexec", "runuser"}:
+        raise RuntimeError("Give me the command after the privilege wrapper. I handle administrator authentication.")
     if not shutil.which("sudo"):
         raise RuntimeError("Root execution needs sudo, but sudo is not installed or not on PATH.")
     # Let sudo own the password prompt on the real terminal. The credential is
@@ -1034,9 +1154,21 @@ def execute_command(argv: list[str], *, requested_by: str = "JARVIS Terminal") -
         "sudo asks for your password only when system policy requires it. "
         "LocalMind never reads or stores the password.",
     ])
+    if confirm and input("Run this exact command as administrator? [y/N] ").strip().lower() not in {"y", "yes"}:
+        audit_command_decision("root_command_rejected", audit_display, True)
+        print("Command cancelled.")
+        return 0
     try:
         audit_command_decision("root_command_approved", audit_display, True)
-        result = subprocess.run(command, cwd=Path.cwd(), check=False)
+        with (tempfile.TemporaryFile() if captured is not None else nullcontext()) as output:
+            result = subprocess.run(command, cwd=Path.cwd(), check=False, stdout=output,
+                                    stderr=subprocess.STDOUT if output is not None else None)
+            if output is not None and captured is not None:
+                from backend.security.trust import trust_layer
+
+                output.seek(max(0, output.tell() - 12_000))
+                safe, _ = trust_layer.redact_secrets(output.read().decode(errors="replace"))
+                captured.append(safe.strip())
     except OSError as exc:
         raise RuntimeError(f"Could not start the approved command: {exc}") from exc
     print(f"Command exit status: {result.returncode}")
@@ -1054,49 +1186,70 @@ def audit_command_decision(action: str, command: str, elevated: bool) -> None:
     }})
 
 
-def propose_and_run_command(task: str) -> int:
+def parse_admin_command(proposed: str, *, from_model: bool = False) -> list[str]:
+    """Prepare direct argv for the reviewed administrator action."""
+    proposed = proposed.strip()
+    block = re.fullmatch(r"```(?:bash|sh)?\s*\n([\s\S]*?)\n```", proposed, re.I)
+    if from_model and block:
+        proposed = block[1].strip()
+    if not proposed or any(char in proposed for char in ("\n", "\r", "\x00")):
+        raise ValueError("I need one command on a single line. No command ran.")
+    try:
+        lexer = shlex.shlex(proposed, posix=True, punctuation_chars="|&;<>")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        argv = list(lexer)
+    except ValueError as exc:
+        raise ValueError("I couldn’t read the command’s quoting. Check the quotes and try again.") from exc
+    if not argv or any(re.fullmatch(r"[|&;<>]+", arg) for arg in argv):
+        raise ValueError("I can preview one direct command. Shell chaining, pipes, and redirection need to be separated first.")
+    if Path(argv[0]).name.lower() == "sudo":
+        argv = argv[1:]
+        if argv[:1] == ["--"]:
+            argv = argv[1:]
+        if not argv or argv[0].startswith("-"):
+            raise ValueError("I can review a command with a plain sudo prefix. Use a terminal for custom sudo options.")
+    tool = Path(argv[0]).name.lower()
+    if tool in {"sudo", "su", "doas", "pkexec", "runuser"}:
+        raise ValueError("Give me the command after the privilege wrapper. I’ll handle administrator authentication.")
+    if from_model and tool in {"sh", "bash", "zsh", "fish", "dash", "ksh", "env"}:
+        raise ValueError("I received a shell or environment wrapper. Ask for the direct executable and arguments.")
+    return argv
+
+
+def propose_command(task: str, session_id: str | None = None) -> list[str]:
     if not task.strip():
         raise RuntimeError("Usage: @jarvis command DESCRIBE THE TASK")
-    session_id = saved_session() or str(uuid.uuid4())
+    session_id = session_id or saved_session() or str(uuid.uuid4())
     result = request("/api/jarvis/chat", {
         "prompt": (
         "Propose one direct Linux command for this user-requested task. Return only one command "
             "on one line, with no explanation, Markdown, shell operators, pipelines, redirection, "
-            "substitution, or chaining. Do not prefix sudo; JARVIS automatically runs explicitly "
-            "requested command actions through sudo. Prefer a read-only diagnostic when "
-            "it answers the request. User task: " + task[:4000]
+            "substitution, or chaining. Name the executable directly, e.g. systemctl status ollama. "
+            "Omit privilege wrappers. JARVIS will show the exact command for user review. "
+            "Prefer a read-only diagnostic when it answers the request. User task: " + task[:4000]
         ),
         "session_id": session_id, "mode": "code", "context": git_context(),
-        "stream": False, "max_tokens": 256,
+        "stream": False, "max_tokens": 192, "reasoning_scale": "off",
     }, timeout=600)
-    set_session(result["session_id"])
-    proposed = str(result.get("response", "")).strip()
-    block = re.fullmatch(r"```(?:bash|sh)?\s*\n([\s\S]*?)\n```", proposed, re.I)
-    if block:
-        proposed = block.group(1).strip()
-    if not proposed or "\n" in proposed or "\r" in proposed:
-        raise RuntimeError("JARVIS did not return exactly one command; nothing was executed. Use /run with an explicit command.")
-    try:
-        argv = shlex.split(proposed)
-    except ValueError as exc:
-        raise RuntimeError(f"JARVIS returned invalid command quoting; nothing was executed: {exc}") from exc
-    if not argv:
-        raise RuntimeError("JARVIS returned an empty command; nothing was executed.")
-    if Path(argv[0]).name.lower() in {"sh", "bash", "zsh", "fish"} and any(arg in {"-c", "-lc", "-ec"} for arg in argv[1:3]):
-        raise RuntimeError("JARVIS proposed shell evaluation; it was not run. Ask for a direct command instead.")
-    print(_paint("JARVIS Command Agent · executing the requested action", "yellow", bold=True))
-    return execute_command(argv, requested_by="JARVIS Command Agent")
+    return parse_admin_command(str(result.get("response", "")), from_model=True)
+
+
+def propose_and_run_command(task: str) -> int:
+    argv = propose_command(task)
+    return execute_command(argv, requested_by="JARVIS Command Agent", confirm=True)
 
 
 def chat(prompt: str, mode: str = "chat", context: str = "", *, streaming: bool = True) -> None:
     session_id = saved_session() or str(uuid.uuid4())
     payload = {"prompt": prompt, "session_id": session_id, "mode": mode,
-               "context": context, "workspace_id": current_workspace_id(), "stream": streaming}
+               "context": context, "workspace_id": current_workspace_id(),
+               "workspace_path": str(Path.cwd()), "stream": streaming}
     if not streaming:
         result = request("/api/jarvis/chat", payload, timeout=600)
         set_session(result["session_id"])
         _response_header(result["model"], result["agent"])
-        if result.get("presentation", {}).get("kind") == "disk_usage":
+        if (result.get("presentation") or {}).get("kind") == "disk_usage":
             render_disk_usage(result["presentation"])
             return
         print(result["response"])
@@ -1284,12 +1437,12 @@ def render_disk_usage(presentation: dict[str, Any]) -> None:
 
 
 SCRIPT_REQUEST = re.compile(r"\b(?:write|create|generate|make)\b.*\b(?:shell\s+)?script\b", re.I)
+BUILD_PREFIX = re.compile(
+    r"^\s*(?:bro[ ,]+)?(?:(?:please|can you|could you)\s+)?"
+    r"(?:develop|build|create|make|implement|write)\s+(?:me\s+)?", re.I
+)
 SOFTWARE_BUILD_REQUEST = re.compile(
-    r"\b(?:develop|build|create|make|implement|write)\b.{0,100}\b"
-    r"(?:software|application|app|calculator|program|website|web\s+app|game|desktop\s+app|"
-    r"terminal\s+app|cli\s+tool|utility)\b|"
-    r"\b(?:software|application|app|calculator|program|website|web\s+app|game)\b.{0,80}\b"
-    r"(?:develop|build|create|make|implement|write)\b", re.I,
+    r"\b(?:software|application|app|calculator|program|website|game|cli tool|utility)\b", re.I
 )
 SYSTEM_ACTION_REQUEST = re.compile(
     r"^\s*(?:(?:please|can you|could you)\s+)?"
@@ -1311,12 +1464,23 @@ def is_script_request(prompt: str) -> bool:
 
 def is_software_build_request(prompt: str) -> bool:
     """Recognize direct requests to create an application, not just discuss one."""
-    return bool(SOFTWARE_BUILD_REQUEST.search(prompt))
+    prefix = BUILD_PREFIX.match(prompt)
+    return bool(prefix and not is_script_request(prompt)
+                and SOFTWARE_BUILD_REQUEST.search(prompt[prefix.end():prefix.end() + 100]))
 
 
 def is_system_action_request(prompt: str) -> bool:
     """Route direct system-changing requests to the command agent, not chat."""
-    return bool(SYSTEM_ACTION_REQUEST.match(prompt))
+    action = SYSTEM_ACTION_REQUEST.match(prompt)
+    if not action or names_nizho_target(prompt):
+        return False
+    subject = prompt[action.end():].strip()
+    return not re.search(
+        r"^(?:me\b|by\b|with\b|explaining\b|talking\b|responding\b|writing\b)|"
+        r"^(?:a\s+|the\s+)?(?:gui\s+|desktop\s+)?calculator\b|"
+        r"\b(?:this|your|the)\s+(?:answer|reply|response|message|paragraph|explanation|format|code|example)\b",
+        subject, re.I,
+    )
 
 
 def is_system_monitor_request(prompt: str) -> bool:
@@ -1342,7 +1506,8 @@ def request_script(prompt: str) -> str:
         "prompt": (
             "Create a complete, concise Bash script for this request: " + prompt + "\n"
             "Return only executable Bash source, without Markdown fences or explanation. "
-            "Target Arch Linux. Make the default behavior safe and read-only, do not use sudo, "
+            "Target the requested Linux distribution, or the observed host when none is specified. "
+            "Make the default behavior safe and read-only, do not use sudo, "
             "do not install packages, do not change system configuration, do not delete files, "
             "and do not contact network services. Include --help and handle missing optional tools."
         ),
@@ -1366,8 +1531,9 @@ def extract_script(response: str) -> str:
 
 
 def create_script(prompt: str) -> int:
-    if is_system_monitor_request(prompt):
-        print("JARVIS · preparing verified Arch monitor", flush=True)
+    use_template = is_system_monitor_request(prompt)
+    if use_template:
+        print("JARVIS · preparing verified Linux monitor", flush=True)
         source = (ROOT / "scripts/templates/monitor-system.sh").read_text(encoding="utf-8")
     else:
         print("JARVIS · preparing script", flush=True)
@@ -1408,6 +1574,9 @@ def create_script(prompt: str) -> int:
     print(f"File:   {target}")
     print("Check:  bash -n passed")
     print(f"Run:    ./{target.name}")
+    if not use_template:
+        print("Review the generated script before running it.")
+        return 0
     if not sys.stdin.isatty():
         print("Not run: approval requires an interactive terminal.")
         return 0
@@ -1894,6 +2063,10 @@ def main() -> int:
             monitor_worker(max(5, min(int(os.environ.get("JARVIS_WATCH_INTERVAL", "60")), 3600)))
             return 0
         args = ns.args
+        if args == ["calculator", "install"]:
+            entry, launcher = install_desktop_calculator()
+            print(f"LocalMind Calculator installed. Open it from your app menu.\n{launcher}\n{entry}")
+            return 0
         if args[:1] in (["stop"], ["backend-stop"]):
             stop_backend()
             return 0
@@ -1994,9 +2167,12 @@ def main() -> int:
                 return install_dependencies_with_agent(joined)
             if is_script_request(joined):
                 return create_script(joined + ("\n\nRelevant piped input:\n" + piped if piped else ""))
+            if is_software_build_request(joined):
+                create_project(joined + ("\n\nPiped input:\n" + piped if piped else ""))
+                return 0
             if is_system_action_request(joined):
                 return propose_and_run_command(joined)
-            context = repository_context(joined)
+            context = git_context()
             if piped:
                 from backend.security.trust import trust_layer
                 safe, _ = trust_layer.redact_secrets(piped)

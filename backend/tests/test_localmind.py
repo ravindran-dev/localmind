@@ -1,13 +1,19 @@
 import io
 import json
+import os
+import sqlite3
+from contextlib import closing
 
 import pytest
 from fastapi.testclient import TestClient
 from prompt_toolkit.keys import Keys
 
+from backend import database
 from backend.database import get_db_connection
+from backend.jarvis import memory as jarvis_memory
 from backend.jarvis import system as jarvis_system
-from backend.jarvis.index import workspace_id
+from backend.jarvis import tools as jarvis_tools
+from backend.jarvis.index import match_text, store_chunks, workspace_id
 from backend.jarvis.workflow import _classify, clear_checkpoint, jarvis_graph
 from backend.main import _measured_process_answer, _measured_storage_answer, app
 from backend.orchestrator.engine import WorkflowOrchestrator
@@ -1007,3 +1013,153 @@ def test_short_factual_prompts_skip_thinking():
     assert quick.think_enabled is False
     planning = NeuralReasoningScale.resolve_scale("auto", prompt="plan my hyprland waybar customizations")
     assert planning.think_enabled is True
+
+
+def test_workspace_tools_are_bounded_and_read_only(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "README.md").write_text("password=secret123\nCode notes")
+    (project / ".env").write_text("PRIVATE")
+    (tmp_path / "outside.txt").write_text("outside")
+    (project / "linked").symlink_to(tmp_path, target_is_directory=True)
+    os.mkfifo(project / "pipe")
+    context = {"workspace_path": str(project)}
+
+    result = jarvis_tools.invoke("filesystem.read", {"path": "README.md"}, context=context)
+    assert result["result"]["content"] == "password=[REDACTED_SECRET]\nCode notes"
+    for path in ("../outside.txt", "linked/outside.txt", ".env", str(tmp_path / "outside.txt"), "pipe"):
+        with pytest.raises((OSError, ValueError)):
+            jarvis_tools.invoke("filesystem.read", {"path": path}, context=context)
+    with pytest.raises(KeyError):
+        jarvis_tools.invoke("filesystem.write", {"path": "README.md", "content": "replace"}, approved=True)
+    assert (project / "README.md").read_text().startswith("password=secret123")
+    assert client.post("/api/jarvis/tools/filesystem.read/invoke",
+                       json={"arguments": {"path": str(project / "README.md")}}).status_code == 403
+
+
+def test_context_fitting_keeps_latest_request_and_complete_tool_batch():
+    rounds = [
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read", "arguments": {"path": name}}}]}
+        for name in ("older.md", "latest.md")
+    ]
+    messages = [
+        {"role": "system", "content": "Follow the user."},
+        {"role": "user", "content": "Earlier question"}, {"role": "assistant", "content": "Old " * 3000},
+        {"role": "user", "content": "Current request"},
+        rounds[0], {"role": "tool", "content": "Earlier result " * 1500},
+        rounds[1], {"role": "tool", "content": "Current result"},
+    ]
+    fitted, report = ModelRuntimeManager.fit_messages(messages, 8192, 1024)
+    assert fitted == [messages[0], *messages[3:4], *messages[-2:]]
+    assert report["estimatedTokens"] <= report["budgetTokens"]
+
+
+def test_nizho_calculator_uses_target_context_and_primary_model(monkeypatch):
+    monkeypatch.setattr(runtime_manager, "_tags", _tags)
+    monkeypatch.setattr(runtime_manager, "_processes", lambda: {})
+    monkeypatch.setattr(jarvis_system, "_os_release", lambda: {"id": "arch", "pretty_name": "Arch Linux"})
+    monkeypatch.setattr(jarvis_system.shutil, "which", lambda name: "/usr/bin/qml6" if name == "qml6" else None)
+    prompt = "bro create a GUI calculator for Nizho OS"
+    assert jarvis_cli.is_software_build_request(prompt)
+    assert not jarvis_cli.is_software_build_request("How can I build a GUI calculator?")
+    assert not jarvis_cli.is_system_action_request("update packages on Nizho")
+    route = _classify({"request": prompt, "structured_output": True})
+    assert route["category"] == "coding" and route["model_id"] == "general"
+    context = jarvis_system.platform_context(prompt)
+    assert all(term in context for term in ("Observed host: Arch Linux", "Fedora bootc", "KDE Plasma", "qml6", "Qt Quick"))
+
+
+def test_nizho_update_inspection_uses_fresh_snapshot_without_commands(monkeypatch, tmp_path):
+    snapshot = tmp_path / "bootc-status.json"
+    monkeypatch.setattr(jarvis_system, "_os_release", lambda: {"id": "nizho"})
+    monkeypatch.setattr(jarvis_system, "_NIZHO_STATUS_FILE", snapshot)
+
+    def unexpected_command(*_args, **_kwargs):
+        pytest.fail("Nizho update inspection must read the published file as the current user")
+
+    monkeypatch.setattr(jarvis_system, "_run", unexpected_command)
+    assert jarvis_system.inspect("updates")["available"] is False
+    snapshot.write_text(json.dumps({
+        "apiVersion": "org.containers.bootc/v1", "kind": "BootcHost",
+        "status": {"booted": {"pinned": False, "incompatible": False, "image": {"version": "1.0"}}},
+    }))
+    assert jarvis_system.inspect("updates")["deployments"]["booted"]["version"] == "1.0"
+    os.utime(snapshot, (0, 0))
+    assert "stale" in jarvis_system.inspect("updates")["error"]
+    response = client.post("/api/jarvis/chat", json={"prompt": "Check Nizho updates", "mode": "system"})
+    assert response.status_code == 200
+    assert "update status is unavailable" in response.json()["response"]
+    assert response.json()["usage"] == {"prompt_tokens": 0, "completion_tokens": 0}
+
+
+def test_memory_context_does_not_include_other_conversations(monkeypatch):
+    monkeypatch.setattr(jarvis_memory, "read", lambda: (
+        "# JARVIS Memory\n\n## Work context\n\nOld workspace\n\n## User notes\n"
+        "- Prefer local tools.\n\n## Recent conversations\nOther session message.\n"
+    ))
+    assert jarvis_memory.context() == "- Prefer local tools."
+
+
+def test_indexed_context_prefers_named_file_in_selected_workspace():
+    scope = workspace_id("/tmp/selected")
+    store_chunks(scope, [
+        {"path": "main.py", "text": "Calls parse_job to load a timer.", "embedding": [1]},
+        {"path": "timers.py", "text": "def parse_job(unit): return unit", "embedding": [1]},
+    ], replace_existing=True)
+    store_chunks(workspace_id("/tmp/another"), [
+        {"path": "timers.py", "text": "Private second workspace.", "embedding": [1]},
+    ], replace_existing=True)
+    found = match_text(scope, "Where does timers.py define parse_job?")
+    assert found[0]["path"] == "timers.py"
+    assert all("Private second workspace" not in item["text"] for item in found)
+
+
+def test_calculator_build_rejects_an_unsafe_draft_before_creating_files(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(jarvis_cli, "request", lambda *_args, **_kwargs: {
+        "response": json.dumps({"files": [
+            {"path": "Calculator.qml", "content": "function run(text) { return eval(text) }"},
+        ]}),
+    })
+    with pytest.raises(RuntimeError, match="evaluates input as code"):
+        jarvis_cli.create_project("Build a scientific GUI calculator for Nizho")
+    assert not list(tmp_path.iterdir())
+
+
+def test_standard_nizho_calculator_uses_verified_template_and_fresh_path(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    existing = tmp_path / "gui-calculator"
+    existing.mkdir()
+    (existing / "Main.qml").write_text("Existing project")
+
+    def unexpected_request(*_args, **_kwargs):
+        pytest.fail("Standard calculator should not spend model tokens")
+
+    monkeypatch.setattr(jarvis_cli, "request", unexpected_request)
+    artifact = jarvis_cli.create_project(
+        "Bro create a GUI calculator for Nizho OS with keyboard input and divide-by-zero handling"
+    )
+    assert artifact["files"] == ["Main.qml", "README.md"]
+    assert (existing / "Main.qml").read_text() == "Existing project"
+    assert (tmp_path / "gui-calculator-2" / "Main.qml").is_file()
+    assert not jarvis_cli.uses_standard_calculator("Create a GUI calculator for Nizho with history")
+
+
+def test_legacy_migration_leaves_source_and_existing_destination_intact(monkeypatch, tmp_path):
+    legacy, active = tmp_path / "legacy.db", tmp_path / "runtime" / "active.db"
+    with closing(sqlite3.connect(legacy)) as conn:
+        conn.execute("CREATE TABLE jarvis_messages (content TEXT)")
+        conn.execute("INSERT INTO jarvis_messages VALUES ('saved conversation')")
+        conn.commit()
+    original = legacy.read_bytes()
+    monkeypatch.setattr(database, "_explicit_db", None)
+    monkeypatch.setattr(database, "_legacy_db", legacy)
+    monkeypatch.setattr(database, "DB_PATH", str(active))
+    database._migrate_legacy_db()
+    with closing(sqlite3.connect(active)) as conn:
+        assert conn.execute("SELECT content FROM jarvis_messages").fetchone() == ("saved conversation",)
+        conn.execute("INSERT INTO jarvis_messages VALUES ('new conversation')")
+        conn.commit()
+    updated = active.read_bytes()
+    database._migrate_legacy_db()
+    assert legacy.read_bytes() == original and active.read_bytes() == updated

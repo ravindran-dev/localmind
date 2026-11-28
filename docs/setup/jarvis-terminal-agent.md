@@ -6,7 +6,7 @@ LocalMind serves JARVIS through the same loopback FastAPI and Ollama gateway use
 
 | Command | Behavior |
 | --- | --- |
-| `@jarvis` | Open the responsive full-screen TUI in a clean session; previous conversations remain persisted but are not replayed into the new screen. The home screen centers the composer; active sessions use a session tab, conversation pane, pinned composer, and a context sidebar on terminals at least 120 columns wide. `/sidebar` toggles that pane. The sidebar shows the workspace, branch, selected mode, live agent/model, evidence state, context sources, and available tools. In coding modes, the local model can use filesystem list/read/write tools with absolute paths across the local filesystem; calls and results appear in the transcript. System-protected paths invoke OS authentication through PolicyKit. Bracketed paste inserts a compact `[pasted N chars]` chip, keeps the pasted text attached to the request, and lets you type more before Enter submits; Ctrl+J inserts a line break. `/new` starts a session; `/exit` closes the client. |
+| `@jarvis` | Open the responsive full-screen TUI in a clean session; previous conversations remain persisted but are not replayed into the new screen. The home screen centers the composer; active sessions use a session tab, conversation pane, pinned composer, and a context sidebar on terminals at least 120 columns wide. `/sidebar` toggles that pane. The sidebar shows the workspace, branch, selected mode, live agent/model, evidence state, context sources, and available tools. In coding modes, the local model can list and read text in the selected project. Calls and results appear in the transcript. Enter sends. Shift+Enter inserts a line break in terminals that distinguish it, such as Kitty. Ctrl+J remains available in legacy terminals. Long and multiline pastes are collapsed in the composer. `/new` starts a session; `/exit` closes the client. |
 | `@jarvis <request>` | Send a natural-language request through LangGraph routing and the local model gateway. |
 | `@jarvis status` / `models` / `history` | Read runtime status, Ollama inventory, or persisted conversation list. |
 | `@jarvis agents` | List implemented agent roles and live model alias availability. |
@@ -25,9 +25,9 @@ LocalMind serves JARVIS through the same loopback FastAPI and Ollama gateway use
 | `@jarvis review` | Review bounded repository context and tracked changes. |
 | `@jarvis code <request>` | Generate a proposed Git patch. Requires a clean Git worktree, creates a detached worktree under the user's LocalMind state directory, validates paths and `git apply --check`, then asks before applying. Rejection removes only the temporary worktree. |
 | `@jarvis test [python|rust|frontend]` | Show the exact repository test command and ask for interactive approval before running it as the user. No shell is used and no `sudo` is available. |
-| `@jarvis <system action>` | Direct requests such as restart, start, stop, enable, disable, mount, update, and install route to the command agent or package tool. Command actions run through `sudo`; `sudo` asks for a password only when system policy requires it. |
+| `@jarvis <system action>` | Direct requests such as restart, start, stop, enable, disable, mount, update, and install route to the command agent or package tool. Model-proposed commands require confirmation before `sudo`; `sudo` asks for a password only when system policy requires it. |
 | `@jarvis run COMMAND [ARG ...]` | Run the explicitly requested command as root through `sudo`, without a shell. JARVIS shows the exact command and working directory first; `sudo` asks for a password only when system policy requires it. |
-| `@jarvis command <task>` | Ask the JARVIS Command Agent to propose one direct command and run it as root through `sudo`. The exact command is shown first; JARVIS rejects multi-line and shell-evaluation proposals. |
+| `@jarvis command <task>` | Ask the JARVIS Command Agent to propose one direct command and run it as root through `sudo`. Review and confirm the exact command. JARVIS rejects multi-line and shell-evaluation proposals. |
 | `@jarvis memory` / `@jarvis remember <note>` | View the private local `MEMORY.md` or save a durable user note. Recent chat turns and the active workspace are also stored as redacted context and supplied to later chat requests. |
 | `@jarvis git status` | Run fixed, read-only Git status in the current directory. |
 | `@jarvis index` / `index delete` | Explicitly index the current directory, or delete its index. Ingestion uses Git ignore rules (or `rg` outside Git), a source-file allowlist, secret redaction, file and chunk limits, and Qwen embeddings. |
@@ -37,7 +37,29 @@ LocalMind serves JARVIS through the same loopback FastAPI and Ollama gateway use
 
 Piped input is capped at 64 KiB and redacted before model use. Ordinary shell history contributes only command text/exit metadata when an integration explicitly supplies it; it never claims to know prior stdout. This installation does not add shell hooks or completions.
 
-Filesystem access is full local-user read/write access in coding mode, including absolute paths and hidden files. File reads are sent to the local model without secret redaction, as requested; binary files can be listed but are not rendered as text. Writes that require administrator rights use a fixed file operation through the system's PolicyKit authentication agent. The password is entered in the OS prompt and is never read by JARVIS. The coding agent does not receive a general root shell.
+In the full-screen interface, press **F1** for help, **F2** to cycle modes,
+or **Esc** to stop displaying a streamed reply. `/copy code` copies the
+last fenced block. `/open PATH` previews a Qt 6 launch, and `/approve`
+starts the exact command as your user. A pasted `qml6 PATH` opens the
+same preview.
+
+In the full-screen chat, `/command TASK` proposes an administrator command
+and `/run COMMAND` previews the command you supply. The transcript shows
+the request and the command. Use `/approve` to run it or **Esc** to cancel.
+The exit status and redacted output appear in the transcript.
+
+Copy an image, then press **F3** or submit `/image` to attach it from the
+clipboard. Clipboard access uses `wl-paste` on Wayland or `xclip` on X11.
+Use `/image PATH` or paste an image file path to attach a saved image.
+JARVIS accepts up to two PNG, JPEG, or WebP files of 5 MiB each. The local
+vision stage reads the images and passes text observations to the answering
+model. Edit `execution.vision_model` in the model configuration to use
+another installed Ollama vision model. `/images clear` removes attachments.
+
+Run `@jarvis calculator install` to add **LocalMind Calculator** to your
+desktop app menu. In JARVIS, `/calculator` previews opening the installed app.
+
+Workspace reads are bounded and secret-redacted. Run JARVIS from the project directory. For repository edits, use the build flow to validate and review a patch in a detached Git worktree. New applications and scripts are created in fresh paths. JARVIS checks generated shell scripts with `bash -n` and saves them for review. On Nizho, JARVIS distinguishes the Fedora bootc and Plasma target from the observed host. User-space projects and systemd user timers fit the immutable image update model.
 
 JARVIS memory lives at `${XDG_STATE_HOME:-~/.local/state}/localmind/MEMORY.md` with user-only file permissions. The backend keeps it shared across terminal, desktop, and SDK sessions. It stores explicit notes, the most recent redacted conversation excerpts, and the last active workspace; it is injected as untrusted context and does not train or modify model weights. The existing SQLite session history remains available separately.
 
