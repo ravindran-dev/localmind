@@ -1,22 +1,26 @@
 # JARVIS permissions and authentication
 
-JARVIS uses two separate steps for privileged actions: LocalMind first shows what an agent wants to do, then Linux authenticates the approved operation.
+For each privileged action, JARVIS first shows the operation for approval. Linux then authorizes it using the account’s existing `sudo` or PolicyKit policy.
 
 ## How it is wired
 
 ### Package installation from the desktop app
 
 1. The JARVIS chat recognizes `install <package> using archon` and sends the request to the typed `package.install` tool.
-2. The Archon Package Manager resolves the package and returns its plan, exact command, and plan hash. It does not install anything at this point.
+2. The Archon Package Manager resolves the package and returns the plan, exact command, and a single-use review token that expires after ten minutes.
 3. LocalMind shows the branded **Review package permission** dialog with the owning agent, package, plan, and exact command.
-4. **Approve once** invokes the same `package.install` tool with the reviewed hash. The backend resolves the plan again and rejects it if it changed.
-5. The backend launches the fixed `pkexec` Archon command. Linux PolicyKit provides its authentication UI; JARVIS never receives or stores the password.
+4. **Approve once** invokes the same `package.install` tool with the review token. The backend resolves the plan again and verifies both the plan and the exact command before executing.
+5. The backend launches the fixed `pkexec` Archon command. Linux PolicyKit handles authentication.
+
+This workflow requires administrator-controlled Archon and `pkexec` executables in system bin directories. A user-owned Archon installation is unavailable to this workflow.
 
 The main code paths are `src/views/JarvisHome.tsx`, `src/components/ui/Dialog.tsx`, `backend/jarvis/tools.py`, and `backend/jarvis/package_actions.py`.
 
 ### Root commands from the terminal
 
-Direct system actions entered as `@jarvis <request>` route to the command agent, which proposes one command. LocalMind displays the requesting agent, exact command, and working directory and asks for confirmation before running the command through `sudo`. `@jarvis run ...` also runs its exact argv through `sudo`; no `--root` switch is needed. `sudo` uses the system's normal authentication timeout and asks for a password when required. LocalMind does not read or save it. The password prompt is owned by Linux `sudo`, so LocalMind cannot restyle it as a branded popup. The LocalMind backend, chat, memory, and read-only inspection stay under the normal user account.
+Direct system actions entered as `@jarvis <request>` route to the command agent, which proposes one command. `@jarvis run COMMAND [ARG ...]` and the TUI’s `/run COMMAND` let you supply the exact command yourself. Both show the command and working directory and wait for a Yes/No decision. Linux `sudo` owns any password prompt. Chat, memory, and read-only inspection run under the normal user account. Approved privileged command output stays in the current terminal, while conversation history stores the program name and exit status.
+
+The HTTP API accepts loopback peers and checks the host and allowed browser origins. Local programs with access to the loopback port can still call the API. Keep the API private on the machine.
 
 ## Manual checks
 

@@ -18,6 +18,7 @@ from backend.router.engine import router_engine
 class JarvisState(TypedDict, total=False):
     request: str
     workspace_tools: bool
+    repository_inspection: bool
     structured_output: bool
     has_image_context: bool
     mode: str
@@ -40,6 +41,15 @@ _DESKTOP_TERMS = (
     "compositor", "window manager", "tiling", "desktop", "rice", "ricing", "dotfile",
     "wofi", "rofi", "wlogout", "swaync", "quickshell", "wallpaper", "i3wm", "keybind",
 )
+
+_NIZHO_NATIVE_AREAS = {
+    "privacy": re.compile(
+        r"\b(?:privacy (?:score|status|settings|controls|protections)|dns[- ]over[- ]tls|"
+        r"encrypted dns|mac randomi[sz]ation|ipv6 privacy|hostname privacy|"
+        r"(?:browser|firefox) sandbox|firewall|nizhod)\b", re.I,
+    ),
+    "pulse": re.compile(r"\b(?:nizho pulse|pulse health|system health|reliability status)\b", re.I),
+}
 
 _SYSTEM_AREAS = {
     "desktop": _DESKTOP_TERMS,
@@ -82,6 +92,18 @@ def _system_area(request: str) -> str:
     return _system_areas(request)[0]
 
 
+def _nizho_areas(request: str, *, nizho_host: bool) -> list[str]:
+    if not nizho_host and not re.search(r"\b(?:nizho|nizhod)\b", request, re.I):
+        return []
+    if re.match(r"^\s*(?:what (?:is|are)|define|explain how)\b", request, re.I) and not re.search(
+        r"\b(?:my|current|now|status|this (?:machine|system|host)|nizho|nizhod)\b", request, re.I,
+    ):
+        return []
+    if re.match(r"^\s*(?:please\s+)?(?:create|write|implement|build|design|how (?:do|can|to))\b", request, re.I):
+        return []
+    return [area for area, pattern in _NIZHO_NATIVE_AREAS.items() if pattern.search(request)]
+
+
 def _classify(state: JarvisState) -> dict[str, Any]:
     request = state["request"].lower()
     package = jarvis_tools.package_install_intent(request)
@@ -91,6 +113,8 @@ def _classify(state: JarvisState) -> dict[str, Any]:
                 "tool_result": {}, "system_area": "", "evidence": {}}
     words = set(re.findall(r"[a-z0-9_]+", request))
     mode = state.get("mode", "chat")
+    nizho_host = jarvis_system.is_nizho_host()
+    native_areas = _nizho_areas(request, nizho_host=nizho_host)
     source_like = (
         "```" in request
         or (
@@ -99,7 +123,7 @@ def _classify(state: JarvisState) -> dict[str, Any]:
         )
         or bool(re.search(r"\b[\w./-]+\.(?:py|rs|ts|tsx|js|jsx|go|java|c|h|cpp)\b", request))
     )
-    if mode in {"code", "coding", "plan", "review"}:
+    if state.get("repository_inspection") or mode in {"code", "coding", "plan", "review"}:
         category = "coding"
     elif mode == "system":
         category = "system"
@@ -116,9 +140,11 @@ def _classify(state: JarvisState) -> dict[str, Any]:
         # A pasted source snippet plus "space complexity" is a code question;
         # the word "space" alone must not trigger disk diagnostics.
         category = "coding"
+    elif native_areas:
+        category = "system"
     elif any(word in words for word in ("summarize", "summary", "classify", "extract", "convert", "format", "rewrite", "briefly")) or "quick task" in request:
         category = "quick"
-    elif "nizho" in words and not jarvis_system.is_nizho_host():
+    elif "nizho" in words and not nizho_host:
         category = "general"
     elif any(term in request for term in _DESKTOP_TERMS):
         # Desktop/compositor questions are about *this* machine: collect its
@@ -131,7 +157,7 @@ def _classify(state: JarvisState) -> dict[str, Any]:
     ) or re.search(r"\b[\w./-]+\.(?:py|rs|ts|tsx|js|jsx|go|java|c|h|cpp)\b", request):
         category = "coding"
     elif len(words) <= 16 and not words.intersection(
-        {"what", "why", "how", "explain", "analyze", "analysis", "compare", "design", "plan", "reason", "recommend", "debug", "review", "define", "definition", "describe", "difference"}
+        {"what", "why", "how", "explain", "analyze", "analysis", "compare", "design", "plan", "reason", "recommend", "debug", "review", "define", "definition", "describe", "difference", "continue", "resume"}
     ):
         # Short factual and conversational prompts do not need the larger model;
         # the fast local profile keeps everyday terminal requests responsive.
@@ -144,8 +170,11 @@ def _classify(state: JarvisState) -> dict[str, Any]:
         "code" if category == "coding" else
         "quick_task" if category == "quick" else "general"
     )
-    resolved = router_engine.resolve_route(model_category, allow_fallback=True)
-    areas = _system_areas(request) if category == "system" else []
+    areas = (native_areas or _system_areas(request)) if category == "system" else []
+    if areas and areas[0] in _NIZHO_NATIVE_AREAS and not state.get("structured_output") and not state.get("has_image_context"):
+        resolved = {"selectedModelId": "system-observer (no LLM)", "modelName": "system-observer (no LLM)"}
+    else:
+        resolved = router_engine.resolve_route(model_category, allow_fallback=True)
     return {"category": category, "model_id": resolved["selectedModelId"],
             "model_name": resolved["modelName"],
             "reasoning_scale": resolved.get("recommendedReasoningScale", "medium"),

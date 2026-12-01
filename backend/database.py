@@ -144,6 +144,19 @@ def init_db():
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS jarvis_messages_session_idx ON jarvis_messages(session_id, id)")
     cursor.execute("""
+    CREATE TABLE IF NOT EXISTS jarvis_image_context (
+        message_id INTEGER PRIMARY KEY REFERENCES jarvis_messages(id) ON DELETE CASCADE,
+        observations TEXT NOT NULL
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS jarvis_repositories (
+        session_id TEXT PRIMARY KEY REFERENCES jarvis_sessions(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        objective TEXT NOT NULL
+    )
+    """)
+    cursor.execute("""
     CREATE TABLE IF NOT EXISTS jarvis_index_chunks (
         id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL,

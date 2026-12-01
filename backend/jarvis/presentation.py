@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -19,6 +20,67 @@ def nizho_update_markdown(evidence: dict[str, Any]) -> str | None:
         lines.append(f"| {label.title()} | {version} |")
     lines.extend(["", f"Snapshot age: {evidence['snapshot_age_seconds']} seconds."])
     return "\n".join(lines)
+
+
+def _nizho_text(value: str) -> str:
+    return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", value)
+
+
+def nizho_status_markdown(evidence: dict[str, Any]) -> str | None:
+    """Render only normalized facts, including independently available native checks."""
+    kind = evidence.get("kind")
+    if kind not in {"nizho_privacy", "nizho_pulse"}:
+        return None
+    title = "Nizho privacy" if kind == "nizho_privacy" else "Nizho Pulse health"
+    if not evidence["available"]:
+        text = f"**{title} is unavailable.** {evidence['error']}"
+    else:
+        facts = evidence["facts"]
+        lines = [f"### {title}", ""]
+        if kind == "nizho_privacy":
+            dns = facts["DnsOverTls"]
+            dns_status = facts["DnsStatus"]
+            if dns_status == "ForcedPlaintext":
+                dns_display = "Plaintext allowed on a network by exception"
+            else:
+                dns_display = "Enabled" if dns is True else "Disabled" if dns is False else "Unconfirmed"
+                if dns_status:
+                    dns_display += f" ({_nizho_text(dns_status)})"
+            score = facts["PrivacyScore"]
+            lines.extend([
+                f"- **DNS-over-TLS** {dns_display}",
+                f"- **Privacy score** {f'{score}/100' if score is not None else 'Unavailable'}",
+            ])
+            for key, label in (
+                ("MacRandomization", "MAC randomization"), ("HostnamePrivacy", "Hostname privacy"),
+                ("IPv6Privacy", "IPv6 privacy"), ("Firewall", "Firewall"),
+            ):
+                value = facts[key]
+                lines.append(f"- **{label}** " + ("Enabled" if value is True else "Disabled" if value is False else "Unknown"))
+            for key, label in (("SandboxStatus", "App sandbox"), ("BrowserSandbox", "Browser sandbox")):
+                lines.append(f"- **{label}** {_nizho_text(facts[key] or 'Unknown')}")
+        else:
+            lines.append(f"**{facts['Health']}**" + (f" · {_nizho_text(facts['Summary'])}" if facts["Summary"] else ""))
+            metrics = []
+            for key, label, unit in (("CpuUtil", "CPU", "%"), ("MemPct", "Memory", "%"), ("TempMax", "Peak temperature", " °C")):
+                value = facts[key]
+                if value is not None:
+                    metrics.append(f"{label} {value:g}{unit}")
+            if metrics:
+                lines.extend(["", " · ".join(metrics)])
+            if facts["Findings"]:
+                lines.append("")
+                lines.extend(
+                    f"- **{_nizho_text(severity)} · {_nizho_text(domain)}** {_nizho_text(summary)}"
+                    for severity, domain, summary in facts["Findings"]
+                )
+        lines.extend(["", f"Source `{evidence['source']}` · observed {evidence['snapshot_age_seconds']}s ago."])
+        text = "\n".join(lines)
+    for related in evidence.get("related_observations", {}).values():
+        report = nizho_status_markdown(related)
+        if report:
+            text += f"\n\n{report}"
+    return text
 
 
 def disk_usage_presentation(evidence: dict[str, Any]) -> dict[str, Any] | None:

@@ -1,5 +1,5 @@
-import os
 import re
+from pathlib import Path
 from typing import Any
 
 # Standard security redaction rules
@@ -37,9 +37,10 @@ class SecurityTrustLayer:
 
     def validate_file_path(self, target_path: str, allowed_root: str) -> bool:
         """Validates that a path does not escape the allowed root directory (anti-traversal)."""
-        abs_target = os.path.abspath(target_path)
-        abs_root = os.path.abspath(allowed_root)
-        return abs_target.startswith(abs_root)
+        try:
+            return Path(target_path).resolve().is_relative_to(Path(allowed_root).resolve())
+        except (OSError, RuntimeError, ValueError):
+            return False
 
     def check_tool_permission(
         self, tool_name: str, args: dict[str, Any]

@@ -90,7 +90,7 @@ def _service_status(args: dict[str, Any], _approved: bool, _context: dict[str, A
     argv = ["systemctl"]
     if args.get("user"):
         argv.append("--user")
-    argv.extend(["status", unit, "--no-pager", "-n", "25"])
+    argv.extend(["--no-pager", "-n", "25", "status", "--", unit])
     return {"status": "completed", "result": {"unit": unit, **system._run(argv, 6.0)}}
 
 
@@ -135,8 +135,8 @@ def _workspace_search(args: dict[str, Any], _approved: bool, _context: dict[str,
 
 
 def _image_generate(args: dict[str, Any], _approved: bool, _context: dict[str, Any]) -> dict[str, Any]:
-    result = imagegen.submit(args["prompt"], width=args.get("width", 512),
-                             height=args.get("height", 512), steps=args.get("steps", 4),
+    result = imagegen.submit(args["prompt"], width=args.get("width", imagegen.DEFAULT_SIZE),
+                             height=args.get("height", imagegen.DEFAULT_SIZE), steps=args.get("steps"),
                              seed=args.get("seed"))
     return {"status": "completed", "result": result}
 
@@ -233,7 +233,7 @@ _SPECS = {
         {"type": "object", "properties": {"category": {"type": "string", "enum": [
             "health", "hardware", "drivers", "network", "storage", "services", "logs", "ports",
             "updates", "packages", "processes", "process", "background_processes", "inspect",
-            "desktop", "compositor", "window_manager"]}},
+            "desktop", "compositor", "window_manager", "privacy", "pulse"]}},
          "required": ["category"], "additionalProperties": False},
         "allow", ("system_observer",), _system_inspect,
     ),

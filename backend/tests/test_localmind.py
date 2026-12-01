@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,13 +19,70 @@ from backend.jarvis.workflow import _classify, clear_checkpoint, jarvis_graph
 from backend.main import _measured_process_answer, _measured_storage_answer, app
 from backend.orchestrator.engine import WorkflowOrchestrator
 from backend.router.engine import router_engine
-from backend.runtime.manager import ModelRuntimeManager, RuntimeUnavailable, runtime_manager
+from backend.runtime.manager import (
+    ModelNotFound,
+    ModelRuntimeManager,
+    RuntimeUnavailable,
+    runtime_manager,
+)
 from backend.security.trust import trust_layer
 from backend.workflows.reprolens import reprolens_pipeline
 from localmind_sdk import LocalMindClient
 from scripts import jarvis_cli
 
-client = TestClient(app)
+client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))
+
+
+def test_api_rejects_untrusted_host_origin_and_peer():
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/health", headers={"Host": "outside.example"}).status_code == 403
+    assert client.get("/api/health", headers={"Origin": "https://outside.example"}).status_code == 403
+    allowed = client.options("/api/jarvis/chat", headers={
+        "Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST",
+    })
+    assert allowed.status_code == 200
+    with TestClient(app, base_url="http://localhost", client=("192.0.2.1", 50000)) as remote:
+        assert remote.get("/api/health").status_code == 403
+
+
+def test_ollama_remote_tags_cannot_be_selected(monkeypatch):
+    manager = ModelRuntimeManager()
+    monkeypatch.setattr(manager, "_request", lambda *_args, **_kwargs: {"models": [
+        {"name": "qwen3.5:4b"},
+        {"name": "remote-model", "remote_host": "https://outside.example"},
+        {"name": "forwarding-tag", "remote_model": "remote-model"},
+    ]})
+    assert list(manager._tags()) == ["qwen3.5:4b"]
+    with pytest.raises(ModelNotFound):
+        manager._resolve("remote-model")
+    with pytest.raises(ModelNotFound):
+        manager._resolve("forwarding-tag")
+
+
+def test_archon_review_is_single_use_and_tied_to_command(monkeypatch):
+    from backend.jarvis import package_actions
+
+    calls = []
+    monkeypatch.setattr(package_actions, "_plan", lambda names: ("sample\n", "/usr/bin/archon", names))
+    monkeypatch.setattr(package_actions, "trusted_system_executable", lambda name: "/usr/bin/" + name)
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout="Installed", stderr="")
+
+    monkeypatch.setattr(package_actions.subprocess, "run", run)
+    with pytest.raises(ValueError, match="Invalid Arch package"):
+        package_actions._normalize_packages(["--example"])
+    plan = package_actions.prepare(["sample"])
+    assert package_actions.execute(["sample"], plan["plan_hash"])["success"]
+    assert calls == [plan["command"]]
+    with pytest.raises(PermissionError, match="already used"):
+        package_actions.execute(["sample"], plan["plan_hash"])
+
+    plan = package_actions.prepare(["sample"])
+    with pytest.raises(PermissionError, match="plan changed"):
+        package_actions.execute(["different-sample"], plan["plan_hash"])
+    assert len(calls) == 1
 
 
 def _tags():
@@ -126,6 +184,25 @@ def test_router_selects_installed_local_profiles(monkeypatch):
     retrieval = client.post("/api/router/resolve", json={"taskCategory": "retrieval"}).json()
     assert code["selectedModelId"] == "coding"
     assert retrieval["selectedModelId"] == "embeddings"
+
+
+def test_chat_uses_explicit_local_model_and_preserves_reasoning_choice(monkeypatch):
+    monkeypatch.setattr(runtime_manager, "_tags", _tags)
+    monkeypatch.setattr(runtime_manager, "_processes", lambda: {})
+    calls = []
+
+    def generate(model_id, messages, max_tokens, temperature, **kwargs):
+        calls.append((model_id, kwargs["reasoning_scale"]))
+        return {"response": "Hello!", "model": model_id, "promptTokens": 20, "completionTokens": 2}
+
+    monkeypatch.setattr(runtime_manager, "chat", generate)
+    payload = {"prompt": "Say a short greeting.", "chat_model": "coding", "reasoning_scale": "off"}
+    response = client.post("/api/jarvis/chat", json=payload)
+    assert response.status_code == 200
+    assert response.json()["model"] == "qwen2.5-coder:3b"
+    assert calls == [("qwen2.5-coder:3b", "off")]
+    assert client.post("/api/jarvis/chat", json={**payload, "chat_model": "embeddings"}).status_code == 400
+    assert client.post("/api/jarvis/chat", json={**payload, "chat_model": "unknown"}).status_code == 404
 
 
 def test_jarvis_routes_pasted_code_complexity_question_to_coding_not_system(monkeypatch):
@@ -763,7 +840,7 @@ def test_jarvis_tui_transcript_cursor_stays_within_rendered_line_bounds():
     from jarvis_tui import JarvisTUI
 
     tui = JarvisTUI(jarvis_cli)
-    assert tui.mouse_support is False
+    assert tui.mouse_support is True
     tui.messages = [
         {"role": "user", "text": "check system"},
         {"role": "assistant", "text": "Line 1\nLine 2\nLine 3"},

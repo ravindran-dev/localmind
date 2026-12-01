@@ -11,7 +11,7 @@ if [[ ! -d "$root/node_modules" ]]; then
   exit 2
 fi
 command -v curl >/dev/null || { echo 'curl is required for backend readiness checks.' >&2; exit 2; }
-LOCALMIND_HOST=127.0.0.1 LOCALMIND_PORT=8420 uv run uvicorn backend.main:app --host 127.0.0.1 --port 8420 &
+LOCALMIND_HOST=127.0.0.1 LOCALMIND_PORT=8420 uv run uvicorn backend.main:app --host 127.0.0.1 --port 8420 --no-proxy-headers &
 backend_pid=$!
 frontend_pid=""
 cleanup() {

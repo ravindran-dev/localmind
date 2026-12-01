@@ -49,6 +49,7 @@ The launcher starts LocalMind on demand at `http://127.0.0.1:8420`. Ollama runs 
 | Prepare a repository patch | Run `@jarvis code "Add a timeout to the worker"` from a clean Git checkout. |
 | Write a shell script | `@jarvis script "Summarize disk usage and report the largest directories"` |
 | Inspect the host | `@jarvis system health` or `@jarvis system processes` |
+| Inspect Nizho OS | `@jarvis system privacy` or `@jarvis system pulse` |
 | Index a project | Run `@jarvis index` from the project directory after pulling the embeddings model. |
 
 ### Terminal shortcuts
@@ -58,11 +59,23 @@ The launcher starts LocalMind on demand at `http://127.0.0.1:8420`. Ollama runs 
 | **Enter** / **Shift+Enter** | Send / insert a newline. **Ctrl+J** also inserts a newline in legacy terminals. |
 | **F1** / **F2** | Open help / cycle through Ask, Plan, Build, and Review. |
 | **F3** or `/image` | Attach a copied image from the clipboard. Use `/image PATH` for a saved file. |
+| **F5** or `/history` | List saved conversations. Use `/resume NUMBER` to reopen one. |
 | **Esc** | Stop displaying a streamed reply or cancel a pending action. |
+| Drag or **F4** | Drag to copy transcript text, or press **F4** to copy the selection or latest reply. |
+| `/copy conversation` | Copy the visible chat’s user and assistant messages. |
 | `/copy code` | Copy the last fenced code block from the latest reply. |
-| `/command TASK` or `/run COMMAND` | Preview an administrator command for review. Submit `/approve` to continue. |
+| `/command TASK` or `/run COMMAND` | Preview an administrator command. Reply **Yes** to run it or **No** to cancel. |
+| `/run-user COMMAND` | Preview a command with normal user permissions before deciding. |
 
-Attach up to two PNG, JPEG, or WebP files of 5 MiB each. Clipboard attachment uses `wl-paste` on Wayland or `xclip` on X11. The local vision pass extracts relevant text and visual details, then gives those observations to the answering model.
+JARVIS reopens your saved conversation by default. Use `@jarvis --new` or `/new` for a fresh chat. Approved command results and redacted image observations are available to later turns in the same conversation.
+
+Attach up to two PNG, JPEG, or WebP files of 5 MiB each. Clipboard attachment uses `wl-paste` on Wayland or `xclip` on X11. LocalMind can read text-heavy screenshots with Tesseract OCR when available. Visual questions use the local vision model. Both paths pass observations to the answering model.
+
+Use `/draw DESCRIPTION` or ask “Create an image of the architecture of this project.” JARVIS
+passes the image brief and relevant checkout facts to ComfyUI, then returns a link to the
+generated PNG. The default is Z-Image-Turbo Q4_K_M. With the local ComfyUI runtime
+already installed, run `python3 scripts/install-z-image.py` to install the pinned
+GGUF loader and model weights in user space. The downloads total about 6.7 GB.
 
 ### Nizho and desktop apps
 

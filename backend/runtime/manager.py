@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import httpx
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.runtime.reasoning import NeuralReasoningScale, extract_reasoning
 from backend.scheduler.scheduler import scheduler
@@ -28,6 +28,13 @@ class RuntimeUnavailable(RuntimeError):
 
 class ModelNotFound(KeyError):
     """Raised when a requested alias or installed Ollama tag is unknown."""
+
+
+class RuntimeOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    num_ctx: int | None = Field(default=None, ge=1024, le=32768, strict=True)
+    num_gpu: int | None = Field(default=None, ge=-1, le=256, strict=True)
 
 
 class RuntimeConfig(BaseModel):
@@ -130,7 +137,13 @@ class ModelRuntimeManager:
 
     def _tags(self) -> dict[str, dict[str, Any]]:
         payload = self._request("GET", "/api/tags", timeout=5)
-        return {item.get("name", item.get("model", "")): item for item in payload.get("models", [])}
+        # Ollama lists remote-backed tags alongside local weights. A loopback
+        # connection to the server does not make those models local.
+        return {
+            item.get("name", item.get("model", "")): item
+            for item in payload.get("models", [])
+            if not (item.get("remote_host") or item.get("remote_model"))
+        }
 
     def _processes(self) -> dict[str, dict[str, Any]]:
         payload = self._request("GET", "/api/ps", timeout=5)
@@ -207,7 +220,9 @@ class ModelRuntimeManager:
             "roleAlias": alias or "other",
             "roles": (profile or {}).get("roles", []),
             "capabilities": details.get("capabilities", []),
-            "modelType": (profile or {}).get("type", "chat"),
+            "modelType": (profile or {}).get(
+                "type", self._discovered_model_type(details),
+            ),
             "memoryUsageMb": round(size_vram / 1024 / 1024) if loaded else 0,
             "processor": processor,
             "gpuInferenceAvailable": bool(loaded and size_vram),
@@ -243,6 +258,22 @@ class ModelRuntimeManager:
 
     def get_model(self, model_id: str) -> dict[str, Any] | None:
         return next((model for model in self.list_models() if model["id"] == model_id), None)
+
+    @staticmethod
+    def _discovered_model_type(details: dict[str, Any]) -> str:
+        capabilities = details.get("capabilities") or ()
+        return "embedding" if "embedding" in capabilities and "completion" not in capabilities else "chat"
+
+    def select_chat_model(self, model_id: str) -> str:
+        """Validate an explicit selection against the local Ollama inventory."""
+        tag = (self.profiles.get(model_id) or {}).get("name", model_id)
+        details = self._tags().get(tag)
+        if details is None:
+            raise ModelNotFound(f"Model {model_id} is not installed locally in Ollama.")
+        _, profile = self._profile_for_tag(tag)
+        if (profile or {}).get("type", self._discovered_model_type(details)) == "embedding":
+            raise ValueError(f"{tag} is an embedding model. Select a chat model.")
+        return tag
 
     def _resolve(self, model_id: str) -> tuple[str, str, dict[str, Any] | None]:
         profile = self.profiles.get(model_id)
@@ -446,10 +477,11 @@ class ModelRuntimeManager:
         think: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         response_format: str | dict[str, Any] | None = None,
+        runtime_options: RuntimeOptions | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         think_on = scale_cfg.think_enabled if think is None else think
         expansion = scale_cfg.predict_expansion if think_on else 0
-        num_ctx = self._context_length()
+        num_ctx = runtime_options.num_ctx if runtime_options and runtime_options.num_ctx else self._context_length()
         predict_tokens = max(1, min(int(max_tokens) + expansion, 8192, num_ctx // 2))
         schema_tokens = self._estimate_tokens(json.dumps(tools)) if tools else 0
         fitted, report = self.fit_messages(messages, num_ctx, predict_tokens + schema_tokens)
@@ -473,6 +505,8 @@ class ModelRuntimeManager:
         }
         if self._supports_thinking(tag):
             body["think"] = bool(think_on)
+        if runtime_options and runtime_options.num_gpu is not None:
+            body["options"]["num_gpu"] = runtime_options.num_gpu
         if tools:
             body["tools"] = tools
         if response_format:
@@ -564,6 +598,7 @@ class ModelRuntimeManager:
         reasoning_scale: float | int | str | None = None,
         reasoning_effort: str | None = None,
         task_category: str = "general",
+        runtime_options: RuntimeOptions | None = None,
     ) -> dict[str, Any]:
         tag, alias, profile = self._resolve(model_id)
         if profile and profile.get("type") == "embedding":
@@ -580,7 +615,7 @@ class ModelRuntimeManager:
             )
             body, _context = self._build_chat_body(
                 tag, messages, max_tokens, temperature, scale_cfg,
-                stream=False, tools=tools, response_format=response_format,
+                stream=False, tools=tools, response_format=response_format, runtime_options=runtime_options,
             )
             result = self._chat_request(body)
             first_message = result.get("message", {}) or {}
@@ -596,6 +631,7 @@ class ModelRuntimeManager:
                     self._with_reasoning_notes(messages, str(first_message.get("thinking") or "")),
                     max(int(max_tokens), 512), temperature, scale_cfg,
                     stream=False, think=False, tools=tools, response_format=response_format,
+                    runtime_options=runtime_options,
                 )
                 retry = self._chat_request(retry_body)
                 retry_message = dict(retry.get("message", {}) or {})
@@ -696,6 +732,7 @@ class ModelRuntimeManager:
         reasoning_scale: float | int | str | None = None,
         reasoning_effort: str | None = None,
         task_category: str = "general",
+        runtime_options: RuntimeOptions | None = None,
     ) -> Iterator[str]:
         tag, alias, profile = self._resolve(model_id)
         if profile and profile.get("type") == "embedding":
@@ -711,6 +748,7 @@ class ModelRuntimeManager:
             )
             body, context_report = self._build_chat_body(
                 tag, messages, max_tokens, temperature, scale_cfg, stream=True, tools=tools,
+                runtime_options=runtime_options,
             )
             if context_report["droppedTurns"] or context_report["trimmed"]:
                 yield json.dumps({"localmind": {"event": "context_fitted", **context_report}})
@@ -761,7 +799,7 @@ class ModelRuntimeManager:
                 tag,
                 self._with_reasoning_notes(messages, "".join(thinking_parts)),
                 max(int(max_tokens), 512), temperature, scale_cfg,
-                stream=True, think=False, tools=tools,
+                stream=True, think=False, tools=tools, runtime_options=runtime_options,
             )
             yield from self._stream_body(answer_body)
         finally:

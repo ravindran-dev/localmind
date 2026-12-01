@@ -16,10 +16,13 @@ import tempfile
 import textwrap
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.error import HTTPError
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from prompt_toolkit.application import Application, run_in_terminal
@@ -27,24 +30,37 @@ from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.cursor_shapes import CursorShape, SimpleCursorShapeConfig
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.formatted_text import FormattedText, fragment_list_to_text
 from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
-from prompt_toolkit.layout import Dimension, HSplit, Layout, VSplit, Window, WindowAlign
+from prompt_toolkit.layout import (
+    Dimension,
+    HSplit,
+    Layout,
+    VSplit,
+    Window,
+    WindowAlign,
+)
 from prompt_toolkit.layout.containers import ConditionalContainer
-from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
-from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent
+from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor, TabsProcessor
+from prompt_toolkit.layout.utils import explode_text_fragments
+from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
-from prompt_toolkit.widgets import Frame
+
+from backend import imagegen
+from backend.jarvis import calculator as local_calculator
+from backend.jarvis.repository import standalone_path
+from backend.runtime.manager import RuntimeOptions
+from scripts import jarvis_palette, jarvis_voice, jarvis_workflows
+from scripts.jarvis_palette import EFFORT_LEVELS, MODES, PaletteItem
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-
-
 @dataclass(frozen=True)
 class ClipboardImage:
     name: str
@@ -135,6 +151,158 @@ def wrap_cells(text: str, width: int):
     yield "".join(line)
 
 
+def wrap_words(text: str, width: int) -> list[str]:
+    """Use terminal cell widths and split a word only if it cannot fit a row."""
+    lines: list[str] = []
+    line = ""
+    occupied = 0
+    for word in text.split():
+        cells = get_cwidth(word)
+        if line and occupied + 1 + cells > width:
+            lines.append(line)
+            line, occupied = "", 0
+        if cells > width:
+            pieces = list(wrap_cells(word, width))
+            lines.extend(pieces[:-1])
+            line, occupied = pieces[-1], get_cwidth(pieces[-1])
+        elif line:
+            line += " " + word
+            occupied += 1 + cells
+        else:
+            line, occupied = word, cells
+    return [*lines, line]
+
+
+def clip_cells(text: str, width: int) -> str:
+    if get_cwidth(text) <= width:
+        return text
+    used = 0
+    for index, char in enumerate(text):
+        used += get_cwidth(char)
+        if used >= width:
+            return text[:index] + "…"
+    return text
+
+
+def composer_spans(text: str, width: int):
+    """Find visual row boundaries, leaving space for the insertion cursor."""
+    start = column = last_space = cells = 0
+    limit = max(1, width - 1)
+    while column < len(text):
+        char = text[column]
+        size = get_cwidth(char)
+        if column > start and cells + size > limit:
+            if char == " ":
+                end = column + 1 if cells < width else column
+            else:
+                end = last_space if last_space > start else column
+            yield start, end
+            start = column = last_space = end
+            cells = 0
+            continue
+        cells += size
+        column += 1
+        if char.isspace():
+            last_space = column
+    yield start, len(text)
+
+
+class ComposerControl(BufferControl):
+    """Display soft rows while keeping cursor, selection, and edits in the buffer."""
+
+    def __init__(self, buffer: Buffer, placeholder: str) -> None:
+        super().__init__(buffer=buffer, input_processors=[
+            TabsProcessor(tabstop=4, char1=" ", char2=" "),
+            ConditionalProcessor(AfterInput(placeholder, "class:placeholder"), Condition(lambda: not buffer.text)),
+        ])
+        self._visual_rows: list[tuple[int, int, int]] = []
+        self._width = 0
+
+    def create_content(self, width: int, height: int, preview_search: bool = False) -> UIContent:
+        original = super().create_content(width, height, preview_search)
+        self._width = width
+        visual_rows = []
+        logical_lines = []
+        cursor = Point(x=0, y=0)
+        for row in range(original.line_count):
+            # BufferControl appends a virtual blank after each logical line.
+            fragments = original.get_line(row)[:-1]
+            text = fragment_list_to_text(fragments)
+            logical_lines.append(explode_text_fragments(fragments))
+            for start, end in composer_spans(text, width):
+                if row == original.cursor_position.y and start <= original.cursor_position.x:
+                    cursor = Point(x=min(end, original.cursor_position.x) - start, y=len(visual_rows))
+                visual_rows.append((row, start, end))
+        self._visual_rows = visual_rows
+
+        def line_at(index: int):
+            row, start, end = visual_rows[index]
+            return logical_lines[row][start:end] + [("", " ")]
+
+        return UIContent(get_line=line_at, line_count=len(visual_rows), cursor_position=cursor)
+
+    def mouse_handler(self, event: MouseEvent):
+        if not 0 <= event.position.y < len(self._visual_rows):
+            return NotImplemented
+        row, start, end = self._visual_rows[event.position.y]
+        logical = Point(x=min(end, start + event.position.x), y=row)
+        return super().mouse_handler(MouseEvent(logical, event.event_type, event.button, event.modifiers))
+
+    def move_cursor(self, delta: int) -> None:
+        if not self._width:
+            (self.buffer.cursor_up if delta < 0 else self.buffer.cursor_down)()
+            return
+        content = self.create_content(self._width, 1)
+        cursor = content.cursor_position
+        target = cursor.y + delta
+        if not 0 <= target < content.line_count:
+            return
+        preferred = self.buffer.preferred_column
+        if preferred is None:
+            preferred = get_cwidth(fragment_list_to_text(content[cursor.y])[:cursor.x])
+        column = preferred
+        row, start, end = self._visual_rows[target]
+        displayed = start
+        for char in fragment_list_to_text(content[target])[:-1]:
+            size = get_cwidth(char)
+            if size > column:
+                break
+            displayed += 1
+            column -= size
+        if displayed == end and target + 1 < content.line_count and self._visual_rows[target + 1][0] == row:
+            displayed = max(start, end - 1)
+        assert self._last_get_processed_line is not None
+        source = self._last_get_processed_line(row).display_to_source(displayed)
+        self.buffer.cursor_position = self.buffer.document.translate_row_col_to_index(row, source)
+        self.buffer.preferred_column = preferred
+
+
+def rounded_panel(body, style: str, *, title=None, width=None):
+    border = partial(Window, style=f"class:{style}.border")
+    heading = [border(width=1, char="╭")]
+    if title is not None:
+        heading.extend([
+            border(width=1, char="─"),
+            Window(FormattedTextControl(lambda: f" {title()} "), dont_extend_width=True, style="class:picker.title"),
+        ])
+    heading.extend([border(char="─"), border(width=1, char="╮")])
+    return HSplit([
+        VSplit(heading, height=1),
+        VSplit([border(width=1, char="│"), Window(width=1), body, Window(width=1),
+                border(width=1, char="│")]),
+        VSplit([border(width=1, char="╰"), border(char="─"), border(width=1, char="╯")], height=1),
+    ], width=width, style=f"class:{style}")
+
+
+class TranscriptControl(FormattedTextControl):
+    def __init__(self, render, cursor, handle_mouse) -> None:
+        super().__init__(render, focusable=False, show_cursor=False, get_cursor_position=cursor)
+        self.handle_mouse = handle_mouse
+
+    def mouse_handler(self, mouse_event: MouseEvent):
+        return self.handle_mouse(mouse_event)
+
+
 class JarvisTUI:
     FONT = {
         "J": ("█████", "   █ ", "   █ ", "█  █ ", " ██  "),
@@ -145,18 +313,22 @@ class JarvisTUI:
         "S": (" ████", "█    ", " ███ ", "    █", "████ "),
     }
 
-    def __init__(self, cli: Any) -> None:
+    def __init__(self, cli: Any, *, fresh: bool = False, voice: bool = False) -> None:
         self.cli = cli
-        # Match OpenCode's home-first launch: persisted sessions stay in local
-        # history, while this TUI starts a clean session unless a session is
-        # selected explicitly in a future resume flow.
+        self.fresh = fresh
         self.session = str(uuid.uuid4())
-        cli.set_session(self.session)
+        self.has_saved_history = False
+        self.history_ids: list[str] = []
         self.workspace = str(Path.cwd())
+        self.repository_path: str | None = None
         context = cli.git_context().splitlines()
         self.branch = next((x.partition(": ")[2] for x in context if x.startswith("Git branch:")),
                            "not a Git repository")
         self.model = "local Ollama"
+        self.model_override: str | None = None
+        self.chat_models: list[dict[str, Any]] = []
+        self.reasoning_effort: str | None = None
+        self.runtime_options: dict[str, int] = {}
         self.agent = "auto"
         self.mode = "ask"
         self.session_title = "New session"
@@ -164,15 +336,22 @@ class JarvisTUI:
         self.context_sources: list[str] = []
         self.evidence_collected = False
         self.show_sidebar = True
-        self.mouse_support = False
+        self.mouse_support = True
         self.status = "Ready"
         self.busy = False
         self.chat_task: asyncio.Task | None = None
+        self.voice_enabled = voice
+        self.voice_draft = False
+        self.voice_stop: asyncio.Event | None = None
+        self.voice_task: asyncio.Task | None = None
+        self.speech_task: asyncio.Task | None = None
         self.attachments: list[Path | ClipboardImage] = []
         self.pending_launch: list[str] | None = None
         self.pending_admin: list[str] | None = None
+        self.pending_user_command: list[str] | None = None
         self.last_admin_result = ""
         self.last_usage = ""
+        self.usage_by_model: dict[str, Counter[str]] = {}
         self.vision_model = ""
         self.messages: list[dict[str, str]] = []
         # Offset is measured in rendered transcript rows from the live bottom.
@@ -181,40 +360,56 @@ class JarvisTUI:
         self._follow_transcript = True
         self._transcript_cursor_line = 0
         self._rendered_line_count = 0
+        self._transcript_text = ""
+        self._transcript_offsets = [0]
+        self._selection_start: int | None = None
+        self._selection_end: int | None = None
+        self._selection_tip: Point | None = None
+        self._dragging = False
+        self._selection_width = 0
         self.pastes: list[tuple[str, str]] = []
         self.agents: list[dict[str, Any]] = []
         self.tools: list[dict[str, Any]] = []
         self._render_cache: dict[tuple[int, str, int], list[tuple[str, str]]] = {}
+        self._palette_group: str | None = None
+        self._palette_items: list[PaletteItem] = []
+        self._palette_catalogs: dict[str, list[PaletteItem]] = {}
+        self._palette_loads: set[str] = set()
+        self._palette_errors: set[str] = set()
+        self._palette_index = 0
+        self._palette_offset = 0
+        self._palette_dismissed = False
         register_extended_keys()
 
-        self.buffer = Buffer(multiline=True, complete_while_typing=False)
-        control = BufferControl(
-            buffer=self.buffer,
-            input_processors=[ConditionalProcessor(
-                AfterInput("Ask anything…", "class:placeholder"),
-                Condition(lambda: not self.buffer.text),
-            )],
-        )
-        self.input = Window(control, height=self._input_height, wrap_lines=True,
-                            style="class:composer.input")
+        self.buffer = Buffer(multiline=True, on_text_changed=self._composer_changed)
+
+        def editor(placeholder: str):
+            return Window(ComposerControl(self.buffer, placeholder), height=Dimension(min=1, max=7),
+                          dont_extend_height=True, style="class:composer.input")
+
+        self.input = editor("Ask anything…")
+        self.session_input = editor("Ask or type / for commands…")
 
         def composer(input_window, width):
+            picker = rounded_panel(
+                Window(FormattedTextControl(self._palette_text), height=self._palette_height, wrap_lines=False),
+                "picker", title=self._palette_title, width=lambda: Dimension.exact(self._palette_width()),
+            )
             body = HSplit([
                 ConditionalContainer(Window(FormattedTextControl(self._attachment_line), height=1),
                                      filter=Condition(lambda: bool(self.attachments))),
                 input_window,
                 Window(FormattedTextControl(self._composer_hint), height=1),
             ])
-            return Frame(body, style="class:composer", width=width)
+            return HSplit([
+                ConditionalContainer(
+                    VSplit([picker, Window(width=Dimension(weight=1))]),
+                    filter=Condition(self._palette_visible),
+                ),
+                rounded_panel(body, "composer"),
+            ], width=width)
 
         self.home_composer = composer(self.input, Dimension(min=16, max=76, preferred=76))
-        self.session_input = Window(BufferControl(
-            buffer=self.buffer,
-            input_processors=[ConditionalProcessor(
-                AfterInput("Ask or type / for commands…", "class:placeholder"),
-                Condition(lambda: not self.buffer.text),
-            )],
-        ), height=self._input_height, wrap_lines=True, style="class:composer.input")
         self.session_composer = composer(self.session_input, Dimension(min=16, weight=1))
 
         large_logo = Condition(self._show_large_logo)
@@ -241,8 +436,7 @@ class JarvisTUI:
             Window(height=Dimension(weight=3)),
         ], style="class:app")
         self.transcript = Window(
-            FormattedTextControl(self._transcript, focusable=False, show_cursor=False,
-                                 get_cursor_position=self._transcript_cursor),
+            TranscriptControl(self._transcript, self._transcript_cursor, self._transcript_mouse),
             height=Dimension(weight=1), wrap_lines=False, style="class:transcript",
         )
         self.sidebar = Window(FormattedTextControl(self._sidebar),
@@ -271,18 +465,22 @@ class JarvisTUI:
         ], style="class:app")
 
         keys = KeyBindings()
+        palette_visible = Condition(self._palette_visible)
 
         @keys.add("escape", eager=True)
         def stop_or_dismiss(event) -> None:
-            if self.pending_admin is not None:
-                self.pending_admin = None
-                self.status = "Ready"
-                self._append("assistant", "I cancelled the preview. No command ran.", model="Local action")
-            elif self.pending_launch is not None:
-                self.pending_launch = None
-                self._append("tool", "Launch cancelled.")
+            if self._palette_visible():
+                self._palette_dismissed = True
+            elif self._has_pending_action():
+                self._cancel_action()
             elif self.chat_task and not self.chat_task.done():
                 self.chat_task.cancel()
+                self._cancel_voice()
+            elif self._cancel_voice():
+                return
+            elif self._selection_start is not None:
+                self._clear_selection()
+                self.app.invalidate()
 
         @keys.add("f1", eager=True)
         def help_panel(event) -> None:
@@ -290,13 +488,39 @@ class JarvisTUI:
 
         @keys.add("f2", eager=True)
         def cycle_mode(event) -> None:
-            modes = ("ask", "plan", "build", "review")
-            self.mode = modes[(modes.index(self.mode) + 1) % len(modes)]
+            self.mode = MODES[(MODES.index(self.mode) + 1) % len(MODES)]
             event.app.invalidate()
 
         @keys.add("f3", eager=True)
         def paste_image(event) -> None:
             self._attach_clipboard()
+
+        @keys.add("f4", eager=True)
+        def copy_reply_or_selection(event) -> None:
+            if text := self._selected_text():
+                self._copy_text(text, empty="")
+            else:
+                self._copy_last_response()
+
+        @keys.add("f5", eager=True)
+        def list_conversations(event) -> None:
+            if not self.busy:
+                if self.buffer.text:
+                    self._history_action("list")
+                else:
+                    self._fill_composer("/history ")
+
+        @keys.add("f6", eager=True)
+        def list_models(event) -> None:
+            if not self.busy:
+                if self.buffer.text:
+                    self._model_action()
+                else:
+                    self._fill_composer("/model ")
+
+        @keys.add("f7", eager=True)
+        def microphone(event) -> None:
+            self._toggle_listen()
 
         def scroll_transcript(rows: int) -> None:
             info = self.transcript.render_info
@@ -311,6 +535,10 @@ class JarvisTUI:
                 min(max_line, new_scroll + info.window_height - 1, info.cursor_position.y + rows),
             )
             self._follow_transcript = new_scroll >= maximum
+            if self._dragging and self._selection_tip is not None:
+                tip = self._selection_tip
+                self._selection_tip = Point(x=tip.x, y=tip.y + new_scroll - info.vertical_scroll)
+                self._selection_end = self._transcript_offset(self._selection_tip)
             self.app.invalidate()
 
         can_scroll_up = Condition(
@@ -328,12 +556,12 @@ class JarvisTUI:
         def wheel_or_arrow_down(event) -> None:
             scroll_transcript(3)
 
-        @keys.add("pageup", eager=True)
+        @keys.add("pageup", filter=~palette_visible, eager=True)
         @keys.add("c-up", eager=True)
         def scroll_up(event) -> None:
             scroll_transcript(-max(1, (self.transcript.render_info.window_height if self.transcript.render_info else 10) - 2))
 
-        @keys.add("pagedown", eager=True)
+        @keys.add("pagedown", filter=~palette_visible, eager=True)
         @keys.add("c-down", eager=True)
         def scroll_down(event) -> None:
             scroll_transcript(max(1, (self.transcript.render_info.window_height if self.transcript.render_info else 10) - 2))
@@ -350,7 +578,45 @@ class JarvisTUI:
 
         @keys.add("enter", eager=True)
         def submit(event) -> None:
+            if self._palette_visible():
+                if self._palette_items:
+                    self._pick_palette(self._palette_index)
+                return
             self._submit()
+
+        @keys.add("tab", filter=Condition(lambda: self.buffer.text.startswith("/")), eager=True)
+        def complete_command(event) -> None:
+            if self._palette_dismissed:
+                self._palette_group = None
+                self._composer_changed(self.buffer)
+            elif self._palette_visible() and self._palette_items:
+                self._pick_palette(self._palette_index, insert_only=True)
+
+        @keys.add("up", filter=palette_visible, eager=True)
+        @keys.add("s-tab", filter=palette_visible, eager=True)
+        def previous_option(event) -> None:
+            self._move_palette(-1)
+
+        @keys.add("down", filter=palette_visible, eager=True)
+        def next_option(event) -> None:
+            self._move_palette(1)
+
+        has_draft = Condition(lambda: bool(self.buffer.text)) & ~palette_visible
+
+        @keys.add("up", filter=has_draft, eager=True)
+        @keys.add("down", filter=has_draft, eager=True)
+        def move_draft_cursor(event) -> None:
+            control = event.app.layout.current_control
+            if isinstance(control, ComposerControl):
+                control.move_cursor(-1 if event.key_sequence[-1].key == Keys.Up else 1)
+
+        @keys.add("pageup", filter=palette_visible, eager=True)
+        def previous_options(event) -> None:
+            self._move_palette(-self._palette_capacity())
+
+        @keys.add("pagedown", filter=palette_visible, eager=True)
+        def next_options(event) -> None:
+            self._move_palette(self._palette_capacity())
 
         @keys.add("c-j", eager=True)
         def newline(event) -> None:
@@ -371,12 +637,16 @@ class JarvisTUI:
         def cancel(event) -> None:
             if self.buffer.text:
                 self.buffer.reset()
+                self._composer_changed(self.buffer)
+                self.voice_draft = False
                 self.pastes.clear()
                 self.status = "Draft cleared"
                 event.app.invalidate()
+            elif self._cancel_voice():
+                return
             elif self.chat_task and not self.chat_task.done():
                 self.chat_task.cancel()
-            elif self.pending_launch or self.pending_admin:
+            elif self._has_pending_action():
                 stop_or_dismiss(event)
             else:
                 event.app.exit()
@@ -395,16 +665,24 @@ class JarvisTUI:
                 "home.logo": "#e9ebff bold",
                 "home.logo.block": "#a78bfa bold",
                 "home.mark": "#9eafff bold",
-                "composer.attachment": "bg:#20232b #b8c5ff bold",
+                "composer.attachment": "bg:#161d29 #b8c5ff",
                 "message.meta": "#8693aa",
+                "message.selection": "bg:#445980 #ffffff",
                 "home.sub": "bg:#080c14 #8b93a4",
                 "home.detail": "bg:#080c14 #b8c0ce",
-                "composer": "bg:#20232b #d7dce5",
-                "composer.border": "bg:#20232b #697b95",
-                "composer.input": "bg:#20232b #f0f2f5",
+                "composer": "bg:#161d29 #d7dce5",
+                "composer.border": "bg:#080c14 #4e5b70",
+                "composer.input": "bg:#161d29 #f0f2f5",
                 "cursor": "bg:#f4c97b #10131a bold",
-                "composer.hint": "bg:#20232b #8b93a4",
+                "composer.hint": "bg:#161d29 #9da8ba",
                 "placeholder": "#777f90 italic",
+                "picker": "bg:#1a2230 #d7dce5",
+                "picker.border": "bg:#080c14 #52637e",
+                "picker.title": "bg:#080c14 #b8c5df",
+                "picker.label": "bg:#1a2230 #f0f3fb",
+                "picker.detail": "bg:#1a2230 #abb8cb",
+                "picker.selected": "bg:#334767 #ffffff",
+                "picker.hint": "bg:#1a2230 #a8b6cc",
                 "transcript": "bg:#080c14 #d7dce5",
                 "tabs": "bg:#17191f #d7dce5",
                 "sidebar": "bg:#17191f #b7bdc9",
@@ -424,8 +702,8 @@ class JarvisTUI:
                 "message.table.header": "bg:#171d29 #8be9fd bold",
                 "message.table.border": "bg:#080c14 #596579",
                 "message.code": "bg:#151923 #e0e6f0",
-                "message.code.label": "bg:#222936 #f4c97b bold",
-                "message.code.border": "bg:#151923 #596579",
+                "message.code.label": "bg:#080c14 #d7ba85",
+                "message.code.border": "bg:#151923 #49566b",
                 "message.code.comment": "#94a4bc",
                 "message.code.added": "#8ed2ad",
                 "message.code.removed": "#ff9caa",
@@ -465,35 +743,187 @@ class JarvisTUI:
                 self.status = self.cli.display_error(exc)
         self.app.invalidate()
 
-    def _input_height(self):
-        rows, cols = self.app.output.get_size()
-        width = min(74, cols - 2) if not self.messages else cols - 2 - (42 if self._sidebar_visible() else 0)
-        width = max(12, width)
-        lines = sum(max(1, (get_cwidth(line) + width - 1) // width)
-                    for line in self.buffer.text.split("\n"))
-        return Dimension.exact(min(lines, 7, max(1, rows - 8)))
-
     def _attachment_line(self):
         names = "   ".join(f"[{index}] {path.name}" for index, path in enumerate(self.attachments, 1))
-        return FormattedText([("class:composer.attachment", "  Images   " + names)])
+        return FormattedText([("class:composer.attachment", "Images   " + names)])
+
+    def _composer_changed(self, buffer: Buffer) -> None:
+        self._palette_dismissed = False
+        self._palette_index = self._palette_offset = 0
+        current = jarvis_palette.query(buffer.text)
+        previous = self._palette_group
+        self._palette_group = current[0] if current else None
+        group = self._palette_group
+        if (group != previous and group in jarvis_palette.DYNAMIC_GROUPS
+                and group not in self._palette_loads and self.app.is_running):
+            self._palette_loads.add(group)
+            self._palette_errors.discard(group)
+            self.app.create_background_task(self._load_palette(group))
+        self._update_palette()
+
+    def _update_palette(self) -> None:
+        current = jarvis_palette.query(self.buffer.text)
+        if not current:
+            self._palette_items = []
+            return
+        group, search = current
+        if group:
+            items = [*jarvis_palette.OPTIONS.get(group, ()), *self._palette_catalogs.get(group, ())]
+        else:
+            items = list(jarvis_palette.COMMANDS)
+            if search:
+                existing = {item.command for item in items}
+                items.extend(item for options in jarvis_palette.OPTIONS.values()
+                             for item in options if item.command not in existing)
+        self._palette_items = jarvis_palette.matching(items, search, group)
+        self._move_palette(0)
+
+    def _palette_catalog(self, source: str) -> list[PaletteItem]:
+        if source == "history":
+            return [PaletteItem(f"/resume {row['id']}", row["id"][:8],
+                                label=str(row.get("title") or "Untitled"))
+                    for row in self._saved_conversations()]
+        if source == "model":
+            rows = self.cli.installed_chat_models(self.cli.request("/api/models", timeout=5))
+            return [PaletteItem(f"/model {row['name']}", str(row.get("status", "installed")),
+                                label=row["name"], keywords=str(row.get("id", ""))) for row in rows]
+        if source == "skill":
+            return [PaletteItem(f"/skill {skill.name}", skill.description, "insert", label=skill.name)
+                    for skill in jarvis_workflows.list_skills()]
+        return [PaletteItem(f"/schedule {row['name']}", str(row["category"]), label=row["name"],
+                            keywords="enabled" if row["enabled"] else "paused")
+                for row in jarvis_workflows.schedules()]
+
+    async def _load_palette(self, source: str) -> None:
+        try:
+            self._palette_catalogs[source] = await asyncio.to_thread(self._palette_catalog, source)
+        except Exception:
+            self._palette_catalogs.pop(source, None)
+            self._palette_errors.add(source)
+        finally:
+            self._palette_loads.discard(source)
+            self._update_palette()
+            self.app.invalidate()
+
+    def _palette_visible(self) -> bool:
+        return (bool(self.buffer.text) and self._palette_group is not None and not self._palette_dismissed
+                and not self.busy and not self.voice_draft and self.voice_stop is None
+                and not self._has_pending_action()
+                and self.app.output.get_size().rows >= (9 if self.messages else 14))
+
+    def _palette_width(self) -> int:
+        cols = self.app.output.get_size().columns
+        if not self.messages:
+            return min(cols, 76)
+        return max(1, min(cols - 2 - (43 if self._sidebar_visible() else 0), 88))
+
+    def _palette_capacity(self) -> int:
+        rows = self.app.output.get_size().rows
+        reserved = 10 if self.messages else 16 if self._show_large_logo() else 12
+        return max(1, min(8, rows - reserved - bool(self.attachments)))
+
+    def _palette_height(self) -> int:
+        return min(self._palette_capacity(), max(1, len(self._palette_items))) + 1
+
+    def _palette_title(self) -> str:
+        title = jarvis_palette.GROUPS.get(self._palette_group or "", "Commands")
+        if self._palette_items:
+            return f"{title} · {self._palette_index + 1}/{len(self._palette_items)}"
+        return title
+
+    def _move_palette(self, delta: int) -> None:
+        self._palette_index = max(0, min(self._palette_index + delta, len(self._palette_items) - 1))
+        capacity = self._palette_capacity()
+        self._palette_offset = min(self._palette_offset, self._palette_index)
+        self._palette_offset = max(self._palette_offset, self._palette_index - capacity + 1)
+
+    def _fill_composer(self, text: str) -> None:
+        self.buffer.text = text
+        self.buffer.cursor_position = len(text)
+
+    def _pick_palette(self, index: int, *, insert_only: bool = False) -> None:
+        if not self._palette_visible() or self.voice_stop is not None or index >= len(self._palette_items):
+            return
+        item = self._palette_items[index]
+        suffix = " " if item.action in {"group", "insert"} else ""
+        self._fill_composer(item.command + suffix)
+        if item.action == "group":
+            return
+        self._palette_dismissed = True
+        if item.action == "run" and not insert_only:
+            self._submit()
+
+    def _palette_mouse(self, index: int, event: MouseEvent):
+        if event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
+            self._pick_palette(index)
+        elif event.event_type == MouseEventType.SCROLL_UP:
+            self._move_palette(-1)
+        elif event.event_type == MouseEventType.SCROLL_DOWN:
+            self._move_palette(1)
+        else:
+            return NotImplemented
+        self.app.invalidate()
+        return None
+
+    def _palette_text(self) -> FormattedText:
+        width = max(1, self._palette_width() - 4)
+        capacity = self._palette_capacity()
+        start = min(self._palette_offset, max(0, len(self._palette_items) - capacity))
+        start = max(start, self._palette_index - capacity + 1)
+        fragments = []
+        for index, item in enumerate(self._palette_items[start:start + capacity], start):
+            active = index == self._palette_index
+            label = " ".join(TERMINAL_CONTROLS.sub("", item.label or item.command).split())
+            detail = " ".join(TERMINAL_CONTROLS.sub("", item.detail).split())
+            marker = " › " if active else "   "
+            style = "class:picker.selected" if active else "class:picker.label"
+            handler = partial(self._palette_mouse, index)
+            gap = 0
+            if self._palette_group == "history" and width >= 30:
+                gap = width - get_cwidth(detail) - 2
+            elif width >= 46 and detail:
+                gap = min(width // 2, get_cwidth(marker + label) + 2)
+            rendered = clip_cells(marker + label, max(1, gap - 2) if gap else width)
+            if gap:
+                fragments.append((style, rendered + " " * (gap - get_cwidth(rendered)), handler))
+                rendered = clip_cells(detail, width - gap)
+                if not active:
+                    style = "class:picker.detail"
+            padding = width - gap - get_cwidth(rendered)
+            fragments.append((style, rendered + " " * padding + "\n", handler))
+        if not self._palette_items:
+            empty = ("Loading local options…" if self._palette_group in self._palette_loads else
+                     "Local options unavailable. Reopen the picker to retry." if self._palette_group in self._palette_errors else
+                     "No matches")
+            fragments.append(("class:picker.detail", clip_cells(empty, width) + "\n"))
+        hint = "↑↓ Move · Enter Pick · Tab Insert · Esc Close" if width >= 46 else "↑↓ · Enter pick · Esc close"
+        fragments.append(("class:picker.hint", clip_cells(hint, width)))
+        return FormattedText(fragments)
 
     def _composer_hint(self):
         cols = self.app.output.get_size().columns
-        hint = "  Enter send  ·  Shift+Enter newline"
-        if cols >= 70:
-            hint += "  ·  F3 paste image"
+        if self.voice_stop is not None:
+            hint = "Recording · F7 or Enter stop · Esc cancel"
+        elif self.voice_draft and self.buffer.text:
+            hint = "Voice draft · Enter send · Ctrl+C clear"
+        elif self.speech_task is not None and not self.speech_task.done():
+            hint = "Speaking · Esc stop"
+        else:
+            hint = "Enter send · Shift+Enter newline"
+            if cols >= 70:
+                hint += " · F7 mic" if self.voice_enabled else " · / commands"
         return FormattedText([("class:composer.hint", hint)])
 
     def _show_large_logo(self) -> bool:
         rows, cols = self.app.output.get_size()
-        return rows >= 20 and cols >= 35
+        return rows >= (24 if self._palette_visible() else 20) and cols >= 35
 
     def _logo(self):
         lines = [" ".join(self.FONT[letter][row] for letter in "JARVIS") for row in range(5)]
         return FormattedText([("class:home.logo.block", "\n".join(lines))])
 
     def _home_details(self):
-        text = "F1 Help     F2 Mode     /open preview" if self.app.output.get_size().columns >= 40 else "F1 Help  ·  F2 Mode"
+        text = "F1 Help     F2 Mode     F5 History" if self.app.output.get_size().columns >= 40 else "F1 Help  ·  F5 History"
         return FormattedText([("class:home.detail", text)])
 
     def _footer(self):
@@ -562,10 +992,15 @@ class JarvisTUI:
                 indented.append((style, piece))
                 line_start = piece.endswith("\n")
         result = indented
+        if self._selection_width != width:
+            self._clear_selection()
+            self._selection_width = width
+        self._transcript_text = "".join(text for _, text in result)
+        self._transcript_offsets = [0, *(match.end() for match in re.finditer("\n", self._transcript_text))]
         self._rendered_line_count = sum(text.count("\n") for _, text in result)
         if self._follow_transcript:
             self._transcript_cursor_line = self._rendered_line_count
-        return FormattedText(result)
+        return FormattedText(self._highlight_selection(result))
 
     def _render_message_body(self, body: str, width: int) -> list[tuple[str, str]]:
         body = TERMINAL_CONTROLS.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
@@ -573,6 +1008,14 @@ class JarvisTUI:
         result: list[tuple[str, str]] = []
         code_marker = ""
         code_language = ""
+
+        def paragraph_gap() -> None:
+            if not result:
+                return
+            if len(result) >= 2 and result[-1][1] == "\n" and result[-2][1].endswith("\n"):
+                return
+            result.append(("", "\n"))
+
         index = 0
         while index < len(lines):
             line = lines[index]
@@ -580,14 +1023,17 @@ class JarvisTUI:
             if fence and not code_marker:
                 code_marker = fence[1]
                 code_language = fence[2].strip().split(maxsplit=1)[0].lower() if fence[2].strip() else "code"
-                label = "─ " + next(wrap_cells(code_language.upper(), max(3, width - 7))) + " "
-                result.append(("", "\n"))
-                result.append(("class:message.code.label",
-                               "┌" + label + "─" * (width - 2 - get_cwidth(label)) + "┐\n"))
+                label = clip_cells(code_language.upper(), max(3, width - 7))
+                paragraph_gap()
+                result.extend([
+                    ("class:message.code.border", "╭─ "),
+                    ("class:message.code.label", label),
+                    ("class:message.code.border", " " + "─" * (width - 5 - get_cwidth(label)) + "╮\n"),
+                ])
                 index += 1
                 continue
             if fence and code_marker and fence[1].startswith(code_marker) and not fence[2].strip():
-                result.append(("class:message.code.border", "└" + "─" * (width - 2) + "┘\n"))
+                result.append(("class:message.code.border", "╰" + "─" * (width - 2) + "╯\n"))
                 code_marker = ""
                 index += 1
                 continue
@@ -616,13 +1062,13 @@ class JarvisTUI:
                 result.extend(self._render_table(rows, width))
                 continue
             if not line.strip():
-                result.append(("", "\n"))
+                paragraph_gap()
                 index += 1
                 continue
 
             heading = re.match(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$", line)
             if heading:
-                result.append(("", "\n"))
+                paragraph_gap()
                 heading_text = self._plain_markdown(heading.group(2))
                 level = len(heading.group(1))
                 heading_style = "class:message.heading.1" if level == 1 else (
@@ -638,10 +1084,11 @@ class JarvisTUI:
                 result.append(("class:message.rule", "  " + "─" * max(8, min(width - 4, 48)) + "\n"))
             else:
                 style = ""
+                leading = continuation = ""
                 quote = re.match(r"^\s*>\s?(.*)$", line)
-                is_quote = bool(quote)
                 if quote:
-                    line, style = "  │ " + quote.group(1), "class:message.quote"
+                    line, style = quote.group(1), "class:message.quote"
+                    leading = continuation = "  │ "
                 else:
                     bullet = re.match(r"^(\s*)([-*+]\s+|\d+[.)]\s+|\[[ xX]\]\s+)(.*)$", line)
                     if bullet:
@@ -654,35 +1101,47 @@ class JarvisTUI:
                             marker = "☑" if raw_marker.lower() == "[x]" else "☐"
                         else:
                             marker = "•" if raw_marker[0] in "-*+" else raw_marker
-                        line = ("  " if not bullet.group(1) else "    ") + marker + "  " + content
+                        level = min(6, len(bullet.group(1).expandtabs(2)))
+                        leading = " " * (2 + level) + marker + "  "
+                        continuation = " " * get_cwidth(leading)
+                        line = content
                 rendered_line = self._plain_markdown(line, preserve_code=True)
-                continuation = "    " if line.startswith(("  • ", "  ☐ ", "  ☑ ")) else (
-                    "    " if line.startswith("    ") else "")
-                if is_quote:
-                    continuation = "  │ "
-                result.extend(self._wrap_prose(self._inline_segments(rendered_line, style), width, continuation))
+                if not leading and line.startswith("    "):
+                    continuation = "    "
+                result.extend(self._wrap_prose(self._inline_segments(rendered_line, style), width,
+                                               continuation, leading=leading, prefix_style=style))
             index += 1
         if code_marker:
-            result.append(("class:message.code.border", "└" + "─" * (width - 2) + "┘\n"))
+            result.append(("class:message.code.border", "╰" + "─" * (width - 2) + "╯\n"))
         return result
 
     @staticmethod
-    def _wrap_prose(fragments, width: int, continuation: str):
-        line_width = 0
+    def _wrap_prose(fragments, width: int, continuation: str, *, leading: str = "", prefix_style: str = ""):
+        line_width = get_cwidth(leading)
+        indent = get_cwidth(continuation)
+        has_text = False
+        if leading:
+            yield prefix_style, leading
         for style, fragment in fragments:
             for token in re.findall(r"\s+|\S+", fragment.expandtabs(4)):
                 size = get_cwidth(token)
-                if not token.isspace() and line_width and line_width + size > width:
-                    yield "", "\n" + continuation
-                    line_width = get_cwidth(continuation)
-                if token.isspace() and line_width + size > width:
+                if token.isspace():
+                    if line_width + size <= width:
+                        yield style, token
+                        line_width += size
                     continue
-                for index, piece in enumerate(wrap_cells(token, max(1, width - line_width))):
-                    if index:
-                        yield "", "\n"
-                        line_width = 0
+                if has_text and line_width + size > width:
+                    yield prefix_style, "\n" + continuation
+                    line_width = indent
+                while token:
+                    piece = next(wrap_cells(token, max(1, width - line_width)))
                     yield style, piece
+                    token = token[len(piece):]
                     line_width += get_cwidth(piece)
+                    if token:
+                        yield prefix_style, "\n" + continuation
+                        line_width = indent
+                has_text = True
         yield "", "\n"
 
     def _render_table(self, rows: list[list[str]], width: int) -> list[tuple[str, str]]:
@@ -690,27 +1149,29 @@ class JarvisTUI:
             return []
         count = max(len(row) for row in rows)
         rows = [row + [""] * (count - len(row)) for row in rows]
-        if count > 3 or count * 5 + (count - 1) * 3 + 2 > width:
+        available = width - 3 * (count - 1) - 2
+        preferred = [max(3, max(get_cwidth(row[col]) for row in rows)) for col in range(count)]
+        longest_words = [max((get_cwidth(word) for row in rows for word in row[col].split()), default=0)
+                         for col in range(count)]
+        widths = [min(target, max(3, min(24, word))) for target, word in zip(preferred, longest_words)]
+        if sum(widths) > available or count > 4:
             output: list[tuple[str, str]] = [("", "\n")]
             headers = rows[0]
             for row_index, row in enumerate(rows[1:]):
                 title = row[0] or f"Row {row_index + 1}"
-                output.append(("class:message.table.header", f"  {title}\n"))
+                output.extend(("class:message.table.header", f"  {line}\n")
+                              for line in wrap_words(title, width - 2))
                 for header, value in zip(headers[1:], row[1:]):
-                    label = f"    {header}: "
-                    wrapped = textwrap.wrap(value, width=max(8, width - len(label) - 2),
-                                            break_long_words=True) or [""]
-                    output.append(("class:message.table", label + wrapped[0] + "\n"))
-                    output.extend(("class:message.table", "      " + piece + "\n")
-                                  for piece in wrapped[1:])
-                output.append(("class:message.table.border", "  " + "─" * min(width - 4, 32) + "\n"))
+                    output.extend(("class:message.table", "    " + line + "\n")
+                                  for line in wrap_words(f"{header}: {value}", width - 4))
+                output.append(("", "\n"))
             return output
-        max_cell = max(5, min(28, (width - 3 * (count - 1) - 2) // count))
-        widths = [min(max_cell, max(3, max(get_cwidth(row[column]) for row in rows)))
-                  for column in range(count)]
+        for _ in range(min(available, sum(preferred)) - sum(widths)):
+            col = max(range(count), key=lambda i: preferred[i] - widths[i])
+            widths[col] += 1
         output: list[tuple[str, str]] = [("", "\n")]
         for row_index, row in enumerate(rows):
-            cells = [list(wrap_cells(cell, widths[column]))
+            cells = [wrap_words(cell, widths[column])
                      for column, cell in enumerate(row)]
             for line_number in range(max(map(len, cells))):
                 values = [cells[column][line_number] if line_number < len(cells[column]) else ""
@@ -724,6 +1185,72 @@ class JarvisTUI:
                 output.append(("class:message.table.border", border))
         output.append(("", "\n"))
         return output
+
+    def _clear_selection(self) -> None:
+        self._selection_start = self._selection_end = None
+        self._selection_tip = None
+        self._dragging = False
+
+    def _transcript_offset(self, point: Point) -> int:
+        row = min(max(0, point.y), len(self._transcript_offsets) - 1)
+        start = self._transcript_offsets[row]
+        end = self._transcript_offsets[row + 1] - 1 if row + 1 < len(self._transcript_offsets) else len(self._transcript_text)
+        return min(start + max(point.x, 0), end)
+
+    def _transcript_mouse(self, event: MouseEvent):
+        if event.event_type in {MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN}:
+            self._scroll_transcript(-3 if event.event_type == MouseEventType.SCROLL_UP else 3)
+            return None
+        if event.event_type == MouseEventType.MOUSE_DOWN and event.button == MouseButton.LEFT:
+            self._dragging = True
+            self._follow_transcript = False
+            self._selection_start = self._selection_end = self._transcript_offset(event.position)
+            self._selection_tip = event.position
+            return None
+        if self._dragging and event.event_type in {MouseEventType.MOUSE_MOVE, MouseEventType.MOUSE_UP}:
+            released_outside = event.event_type == MouseEventType.MOUSE_MOVE and event.button == MouseButton.NONE
+            if not released_outside:
+                self._selection_tip = event.position
+                self._selection_end = self._transcript_offset(event.position)
+            if event.event_type == MouseEventType.MOUSE_UP or released_outside:
+                self._dragging = False
+                if text := self._selected_text():
+                    self._copy_text(text, empty="")
+                else:
+                    self._clear_selection()
+            return None
+        return NotImplemented
+
+    def _selection_bounds(self) -> tuple[int, int] | None:
+        start, end = self._selection_start, self._selection_end
+        if start is None or end is None or start == end:
+            return None
+        return min(start, end), min(max(start, end) + 1, len(self._transcript_text))
+
+    def _selected_text(self) -> str:
+        bounds = self._selection_bounds()
+        if not bounds:
+            return ""
+        text = self._transcript_text[slice(*bounds)]
+        return "\n".join(line.rstrip() for line in text.split("\n")).strip()
+
+    def _highlight_selection(self, fragments):
+        bounds = self._selection_bounds()
+        if not bounds:
+            yield from fragments
+            return
+        start, end = bounds
+        position = 0
+        for style, text in fragments:
+            left = max(0, start - position)
+            right = min(len(text), end - position)
+            if right <= left:
+                yield style, text
+            else:
+                yield style, text[:left]
+                yield style + " class:message.selection", text[left:right]
+                yield style, text[right:]
+            position += len(text)
 
     def _transcript_cursor(self) -> Point:
         return Point(x=0, y=max(0, min(self._transcript_cursor_line, self._rendered_line_count)))
@@ -787,17 +1314,38 @@ class JarvisTUI:
         ]
         if self.branch != "not a Git repository":
             context.append(("class:sidebar.muted", f"  {self.branch}\n"))
+        if self.repository_path:
+            context.extend([
+                ("class:sidebar.label", "\n  Repository\n"),
+                ("class:sidebar.value", f"  {self.repository_path}\n"),
+            ])
         context.extend([
             ("class:sidebar.label", "\n  Local model\n"),
             ("class:sidebar.value", f"  {self.model}\n"),
         ])
         if self.vision_model:
             context.append(("class:sidebar.value", f"  Vision: {self.vision_model}\n"))
+        if self.model_override:
+            context.append(("class:sidebar.value", f"  Selected: {self.model_override}\n"))
+        if self.reasoning_effort:
+            context.append(("class:sidebar.value", f"  Reasoning: {self.reasoning_effort}\n"))
+        if self.runtime_options:
+            settings = ", ".join(f"{key}={value}" for key, value in self.runtime_options.items())
+            context.append(("class:sidebar.value", f"  Runtime: {settings}\n"))
         if self.context_sources:
             context.append(("class:sidebar.label", "\n  Context used\n"))
             context.extend(("class:sidebar.value", f"  · {source}\n") for source in self.context_sources)
         context.append(("class:sidebar.muted", "\n  /context details · /sidebar hide"))
-        return FormattedText(context)
+        width = self.sidebar.render_info.window_width if self.sidebar.render_info else 38
+        wrapped = []
+        for style, text in context:
+            for index, line in enumerate(text.split("\n")):
+                if index:
+                    wrapped.append((style, "\n"))
+                indent = " " * (len(line) - len(line.lstrip()))
+                body = wrap_words(line, max(4, width - len(indent)))
+                wrapped.append((style, ("\n" + indent).join([indent + body[0], *body[1:]]) if line else ""))
+        return FormattedText(wrapped)
 
     @staticmethod
     def _is_artifact_followup(text: str) -> bool:
@@ -805,38 +1353,55 @@ class JarvisTUI:
         return bool(("where" in value and any(term in value for term in ("saved", "located", "file", "project", "it")))
                     or ("review" in value and any(term in value for term in ("it", "project", "file", "calculator", "app"))))
 
-    def _calculator_followup(self, text: str) -> bool:
-        value = text.lower()
-        if re.search(r"\b(?:create|build|design|write|implement|redesign)\b", value):
-            return False
-        if re.search(r"\bcalculator\b", value):
-            return bool(re.search(r"\b(?:ready|installed|open|launch|start|run|find)\b", value))
-        if re.search(r"\b(?:desktop app|standalone app|terminal one|need an? app)\b", value) or (
-            re.search(r"\b(?:ready|installed|open|launch|start|run)\b", value)
-            and re.search(r"\b(?:it|the app|the application)\b", value)
-        ):
-            recent = [item["text"] for item in self.messages[-8:] if item["role"] == "user"]
-            return any(re.search(r"\bcalculator\b", item, re.I) for item in recent)
-        return False
+    def _calculator_followup(self, text: str) -> str | None:
+        return local_calculator.followup_intent(text, self.messages[-12:])
 
-    def _show_desktop_calculator(self, *, launch: bool) -> None:
-        entry, launcher = self.cli.desktop_calculator_paths()
-        if not entry.is_file() or not launcher.is_file():
-            self._append("assistant", (
-                "I couldn’t find an installed LocalMind Calculator. Run "
-                "`@jarvis calculator install` in your shell to add it to the app menu."
-            ), model="Local files")
-            return
-        if launch:
+    def _show_desktop_calculator(self, *, launch: bool, prompt: str = "installed calculator",
+                                 history: list[dict[str, str]] | None = None) -> str:
+        try:
+            calculator = local_calculator.select_calculator(prompt, history or [])
+            answer = local_calculator.calculator_answer(calculator, launch=launch)
+            if launch and calculator:
+                self._preview_launch(str(calculator.entry), label=calculator.label)
+                return answer + "\n\nJARVIS displayed a Yes / No launch preview."
+        except (OSError, RuntimeError, ValueError) as exc:
+            answer = f"Couldn’t read or open the calculator. {exc}"
+            self._append("error", answer)
+            return answer
+        self._append("assistant", answer, model="Local files")
+        return answer
+
+    async def _save_local_turn(self, prompt: str, answer: str) -> None:
+        session = self.session
+        try:
+            await asyncio.to_thread(
+                self.cli.request, f"/api/jarvis/sessions/{quote(session, safe='')}/local-turn",
+                {"prompt": prompt[:64000], "response": answer[:8000]}, timeout=3,
+            )
+            self.cli.set_session(session)
+            self.has_saved_history = True
+        except (OSError, ValueError, RuntimeError):
+            self._append("tool", "Saving this reply to conversation history failed.")
+
+    def _answer_calculator(self, prompt: str, intent: str) -> None:
+        history = self.messages[-12:]
+        self._append("user", prompt)
+        answer = self._show_desktop_calculator(launch=intent == "launch", prompt=prompt, history=history)
+        if self.voice_enabled:
+            spoken = answer.split("\n\nQML source:", 1)[0]
+            if self.pending_launch:
+                spoken += " Type yes to open it, or no to cancel."
+            self._speak(spoken)
+        self.busy = True
+
+        async def save() -> None:
             try:
-                self._preview_launch(str(entry))
-            except (OSError, RuntimeError, ValueError) as exc:
-                self._append("error", str(exc))
-            return
-        self._append("assistant", (
-            "**LocalMind Calculator** is installed as a Qt Quick desktop app. Open it from your "
-            "app menu, or type `/calculator` here and approve the launch."
-        ), model="Local files")
+                await self._save_local_turn(prompt, answer)
+            finally:
+                self.busy = False
+                self.app.invalidate()
+
+        self.app.create_background_task(save())
 
     def _append(self, role: str, text: str, **meta: str) -> None:
         self._keep_transcript_bottom()
@@ -848,11 +1413,12 @@ class JarvisTUI:
         # so the terminal cursor and arrow navigation stay with the session.
         if self.messages:
             self.app.layout.focus(self.session_input)
-        del self.messages[:-80]
         self._keep_transcript_bottom()
         self.app.invalidate()
 
     def _keep_transcript_bottom(self) -> None:
+        if self._dragging or self._selection_bounds():
+            return
         info = self.transcript.render_info
         if info is None or info.vertical_scroll >= info.content_height - info.window_height:
             self._follow_transcript = True
@@ -867,16 +1433,269 @@ class JarvisTUI:
             "### Composer\n"
             "- **Enter** sends · **Shift+Enter** inserts a newline · **Ctrl+J** works in legacy terminals.\n"
             "- **Esc** stops the current reply or cancels a pending action · **F2** cycles modes.\n"
-            "- **PgUp / PgDn** scroll · `/copy` copies the last reply · `/copy code` copies its last code block.\n"
+            "- **PgUp / PgDn** or the mouse wheel scroll. Drag to select and copy transcript text. **F4** copies the selection or the last reply.\n"
+            "- `/copy` copies the last reply · `/copy code` copies its last code block · `/copy conversation` copies the chat.\n"
+            "- Type **/** to search commands. Use **↑/↓** to move, **Enter** to pick, **Tab** to insert, and **Esc** to close.\n"
+            "- **F5** or `/history` opens saved conversations. Type a title or ID to filter. Use `/new` to start fresh.\n"
+            "- **F6** or `/model` lists installed chat models. Use `/model NUMBER`, `/model NAME`, or `/model auto`.\n"
+            "- `/effort auto|off|low|medium|high` sets reasoning effort. `/usage` shows measured tokens. `/doctor` checks the runtime.\n"
+            "- `/runtime context N` and `/runtime gpu N` tune the current terminal. `/runtime reset` restores defaults.\n"
+            "- `/skills` lists local skills. Use `/skill NAME TASK` to select one. `/schedule` lists scheduled checks.\n"
+            "- `/nizho privacy` and `/nizho pulse` show live status on Nizho OS.\n"
+            "- **F7** starts or stops voice input. `/voice on` speaks replies and `/speak` reads the latest reply aloud.\n"
             "### Local actions\n"
             "- **F3** or `/image` attaches the clipboard image. `/image PATH` attaches a file. `/images clear` clears attachments.\n"
+            "- `/draw DESCRIPTION` generates an image locally and returns its file.\n"
             "- `/calculator` previews opening the installed desktop calculator.\n"
-            "- `/open PATH` previews a Qt Quick launch. `/approve` runs the displayed command as your user.\n"
+            "- `/calculator redesign DESCRIPTION` asks the local model for a new look. Use `/open` to preview it.\n"
+            "- `/open PATH` previews a Qt Quick launch. Reply **yes** to run the preview or **no** to cancel.\n"
             "- `/plan`, `/build`, `/review`, `/test` work with the current project.\n"
             "- `/context`, `/sidebar`, `/status`, `/agents`, `/tools`, `/memory`, `/remember`.\n"
             "- `/command TASK` proposes an administrator command. `/run COMMAND` previews the command you provide.\n"
+            "- `/run-user COMMAND` previews a command as your user. Say **run that command** to review a single command from the latest reply.\n"
             "- `/install`, `/mouse`, `/new`, `/exit`."
         ), agent="Help", model="LocalMind")
+
+    @staticmethod
+    def _bare_continuation(text: str) -> bool:
+        return bool(re.fullmatch(
+            r"\s*(?:please\s+)?(?:continue|cotinue|resume|go on|keep going|carry on|"
+            r"(?:continue|pick up) where we left off)(?:\s+please)?[.!?]*\s*",
+            text, re.I,
+        ))
+
+    def _saved_conversations(self) -> list[dict[str, Any]]:
+        rows = self.cli.request("/api/jarvis/sessions", timeout=5)
+        return [
+            row for row in rows if row.get("id") and row.get("message_count", 2) > 0
+            and not (row.get("message_count", 2) <= 2 and self._bare_continuation(str(row.get("title", ""))))
+        ]
+
+    def _restore_conversation(self, payload: dict[str, Any]) -> bool:
+        messages = [
+            {"role": row["role"], "text": str(row["content"]), "model": str(row.get("model") or "LocalMind")}
+            for row in payload["messages"] if row.get("role") in {"user", "assistant"} and row.get("content")
+        ]
+        if not messages:
+            return False
+        self._cancel_voice()
+        session = payload["session"]
+        self.cli.set_session(session["id"])
+        self.session = session["id"]
+        self.repository_path = session.get("repository_path") or None
+        self.session_title = session.get("title") or "Resumed session"
+        self.messages = messages
+        self.has_saved_history = True
+        self._clear_selection()
+        self._follow_transcript = True
+        self.context_sources = []
+        self.evidence_collected = False
+        self.last_artifact = None
+        self.attachments.clear()
+        self.last_admin_result = self.last_usage = self.vision_model = ""
+        self.usage_by_model.clear()
+        self.pending_admin = self.pending_launch = self.pending_user_command = None
+        self.app.layout.focus(self.session_input)
+        self._keep_transcript_bottom()
+        return True
+
+    def _history_action(self, action: str, selector: str = "", *, continuation: str = "") -> None:
+        self.busy = True
+        self.status = "Loading saved conversations"
+        self.app.invalidate()
+
+        async def load() -> None:
+            restored = False
+            try:
+                rows = await asyncio.to_thread(self._saved_conversations)
+                self.status = "Ready"
+                if action == "list":
+                    if selector:
+                        query = selector.casefold()
+                        rows = [row for row in rows if any(query in str(value).casefold()
+                                for value in (row.get("title") or "", row["id"]))]
+                    self.history_ids = [row["id"] for row in rows]
+                    titles = [
+                        " ".join(TERMINAL_CONTROLS.sub("", str(row.get("title") or "")).split()) or "Untitled"
+                        for row in rows
+                    ]
+                    labels = [f"{i}. {title} · `{session_id[:8]}`"
+                              for i, (title, session_id) in enumerate(zip(titles, self.history_ids), 1)]
+                    if labels:
+                        text = ("### Saved conversations\n\n" + "\n".join(labels)
+                                + "\n\nOpen one with `/resume NUMBER` or `/resume ID`.")
+                    elif selector:
+                        text = "No saved conversations match that search."
+                    else:
+                        text = "There are no saved conversations yet."
+                    self._append("tool", text)
+                    return
+
+                if selector:
+                    ids = self.history_ids or [row["id"] for row in rows]
+                    if selector.isdecimal() and len(selector) <= 3 and 1 <= int(selector) <= len(ids):
+                        candidates = [ids[int(selector) - 1]]
+                    else:
+                        candidates = [row["id"] for row in rows if row["id"].startswith(selector)]
+                    if len(candidates) != 1:
+                        self._append("tool", "Choose a unique conversation number or ID from `/history`.")
+                        return
+                elif action == "startup":
+                    saved = self.cli.saved_session()
+                    candidates = [row["id"] for row in rows]
+                    if saved in candidates:
+                        candidates.remove(saved)
+                        candidates.insert(0, saved)
+                else:
+                    candidates = [row["id"] for row in rows if row["id"] != self.session]
+
+                for candidate in candidates:
+                    try:
+                        payload = await asyncio.to_thread(
+                            self.cli.request, f"/api/jarvis/sessions/{quote(candidate, safe='')}", timeout=5,
+                        )
+                    except HTTPError as exc:
+                        if exc.code == 404:
+                            continue
+                        raise
+                    if self._restore_conversation(payload):
+                        restored = True
+                        self.status = "Conversation restored"
+                        break
+                if not restored and action != "startup":
+                    self._append("tool", "I couldn’t find a saved conversation to resume. Use `/history` to check.")
+            except Exception as exc:
+                self.status = "Conversation history unavailable"
+                if action != "startup":
+                    self._append("error", self.cli.display_error(exc))
+            finally:
+                self.busy = False
+                self.app.invalidate()
+            if restored and continuation:
+                if calculator := self._calculator_followup(continuation):
+                    self._answer_calculator(continuation, calculator)
+                else:
+                    self._ask(continuation, "chat")
+
+        self.app.create_background_task(load())
+
+    def _voice_command(self, option: str) -> None:
+        checks = jarvis_voice.readiness()
+        if option == "on":
+            if not (checks["playback"] and checks["speech"]):
+                self._append("error", "Voice playback needs PipeWire and the local Piper voice. Run `@jarvis voice setup` for the voice model.")
+                return
+            self.voice_enabled = True
+        elif option == "off":
+            self.voice_enabled = False
+            self._cancel_voice()
+        elif option:
+            self._append("error", "Use `/voice`, `/voice on`, or `/voice off`.")
+            return
+        status = "on" if self.voice_enabled else "off"
+        mic = "ready" if checks["microphone"] and checks["transcription"] else "setup needed"
+        speech = "ready" if checks["playback"] and checks["speech"] else "setup needed"
+        self._append("tool", f"Spoken replies **{status}** · Dictation {mic} · Playback {speech}\n"
+                     "Use **F7** or `/listen` to record and `/speak` to hear the latest reply.")
+
+    def _cancel_voice(self) -> bool:
+        for task in (self.voice_task, self.speech_task):
+            if task is not None and not task.done():
+                task.cancel()
+                return True
+        return False
+
+    def _toggle_listen(self) -> None:
+        if self.voice_stop is not None:
+            self.voice_stop.set()
+            return
+        if self.busy or self.voice_task is not None:
+            return
+        if self._has_pending_action():
+            self.status = "Finish the pending approval before recording"
+            self.app.invalidate()
+            return
+        if self.buffer.text:
+            self.status = "Send or clear the draft before recording"
+            self.app.invalidate()
+            return
+        checks = jarvis_voice.readiness()
+        if not checks["microphone"]:
+            self._append("error", "Microphone input needs the PipeWire recorder `pw-record`.")
+            return
+        if not checks["transcription"]:
+            self._append("error", "Run `@jarvis voice setup` to install local transcription.")
+            return
+
+        previous_speech = self.speech_task
+        if previous_speech is not None:
+            previous_speech.cancel()
+        stop = self.voice_stop = asyncio.Event()
+        self.busy = True
+        self.status = "Listening"
+
+        def transcribing() -> None:
+            self.voice_stop = None
+            self.status = "Transcribing locally"
+            self.app.invalidate()
+
+        async def listen() -> None:
+            if previous_speech is not None:
+                await asyncio.gather(previous_speech, return_exceptions=True)
+            try:
+                text = await jarvis_voice.record_and_transcribe(stop, transcribing)
+                if text:
+                    self.buffer.insert_text(text)
+                    self.voice_draft = True
+                    self.status = "Review the voice draft and press Enter"
+                else:
+                    self.status = "No speech detected"
+            except (OSError, RuntimeError, TimeoutError) as exc:
+                self.status = "Voice input unavailable"
+                self._append("error", f"Voice input failed. {str(exc) or 'Local audio processing timed out.'}")
+
+        def finish(task: asyncio.Task) -> None:
+            self.voice_task = self.voice_stop = None
+            self.busy = False
+            if task.cancelled():
+                self.status = "Recording cancelled"
+            self.app.invalidate()
+
+        self.voice_task = self.app.create_background_task(listen())
+        self.voice_task.add_done_callback(finish)
+        self.app.invalidate()
+
+    def _speak(self, text: str) -> None:
+        if not text:
+            self._append("tool", "There’s no reply to read aloud.")
+            return
+        self._play_speech(lambda: jarvis_voice.speak(text))
+
+    def _play_speech(self, playback) -> None:
+        checks = jarvis_voice.readiness()
+        if not (checks["playback"] and checks["speech"]):
+            self._append("error", "Voice playback needs PipeWire and the Piper voice from `@jarvis voice setup`.")
+            return
+        previous = self.speech_task
+        if previous is not None:
+            previous.cancel()
+
+        async def play() -> None:
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
+            try:
+                await playback()
+            except (OSError, RuntimeError, TimeoutError) as exc:
+                self._append("error", f"Couldn’t play the reply. {str(exc) or 'Local audio processing timed out.'}")
+
+        def finish(task: asyncio.Task) -> None:
+            if self.speech_task is task:
+                self.speech_task = None
+            self.app.invalidate()
+
+        self.speech_task = self.app.create_background_task(play())
+        self.speech_task.add_done_callback(finish)
+        self.app.invalidate()
 
     def _add_image(self, name: str) -> None:
         if len(self.attachments) >= 2:
@@ -905,7 +1724,7 @@ class JarvisTUI:
             return
         self.busy = True
         self.status = "Reading a clipboard image"
-        self.pending_launch = self.pending_admin = None
+        self.pending_launch = self.pending_admin = self.pending_user_command = None
         self.app.invalidate()
 
         async def attach() -> None:
@@ -921,16 +1740,17 @@ class JarvisTUI:
 
         self.app.create_background_task(attach())
 
-    def _preview_launch(self, name: str) -> None:
+    def _preview_launch(self, name: str, *, label: str = "this Qt Quick application") -> None:
         self.pending_launch = None
         path = Path(name).expanduser().resolve(strict=True)
         if path.suffix.lower() != ".qml" or not path.is_file():
             raise ValueError("Choose a local .qml file to open.")
         runner = self.cli.qt_quick_runner()
         self.pending_launch = [runner, str(path)]
-        self._append("tool", f"Open this Qt Quick application as your user?\n"
+        self.status = "Waiting for Yes / No"
+        self._append("tool", f"Open {label} as your user?\n"
                      f"```sh\n{shlex.join(self.pending_launch)}\n```\n"
-                     "`/approve` launches it · **Esc** cancels.")
+                     "Launch it? **Yes / No**")
 
     async def _launch(self, argv: list[str]) -> None:
         try:
@@ -953,12 +1773,12 @@ class JarvisTUI:
 
     def _preview_admin(self, argv: list[str], activity: dict[str, str] | None = None) -> None:
         self.pending_admin = argv
-        self.status = "Waiting for approval"
+        self.status = "Waiting for Yes / No"
         preview = shlex.join(["sudo", "--", *argv])
         text = (
             f"Here’s the command I’m ready to run as administrator in `{self.workspace}`.\n"
             f"```sh\n{preview}\n```\n"
-            "Type `/approve` to continue or press **Esc** to cancel."
+            "Run this command? **Yes / No**"
         )
         if activity is None:
             self._append("assistant", text, model="Command preview")
@@ -1009,17 +1829,132 @@ class JarvisTUI:
             output: list[str] = []
             try:
                 code = await run_in_terminal(
-                    lambda: self.cli.execute_command(argv, requested_by="JARVIS", captured=output),
+                    lambda: self.cli.execute_command(argv, requested_by="JARVIS", confirm=False, captured=output),
                     render_cli_done=True,
                 )
-                self.last_admin_result = f"Last approved administrator command: {shlex.join(argv)}. Exit status: {code}."
+                program = Path(argv[0]).name
+                self.last_admin_result = f"Last approved administrator program: {program}. Exit status: {code}."
                 text = "The command completed successfully." if code == 0 else f"The command exited with status {code}."
                 if output and output[0]:
                     fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", output[0])), default=0))
                     text += f"\n\n{fence}text\n{output[0]}\n{fence}"
                 self._append("assistant" if code == 0 else "error", text, model="Command result")
+                await self._save_command_result(["sudo", "--", program], code, "")
             except Exception as exc:
                 self._append("error", f"I couldn’t complete the command. {self.cli.display_error(exc)}")
+            finally:
+                self.busy = False
+                self.status = "Ready"
+                self.app.invalidate()
+
+        self.app.create_background_task(run())
+
+    async def _save_command_result(self, argv: list[str], code: int, output: str) -> None:
+        try:
+            await asyncio.to_thread(
+                self.cli.request, f"/api/jarvis/sessions/{quote(self.session, safe='')}/command-result",
+                {"command": shlex.join(argv)[:4000], "exit_status": code, "output": output[-12000:]},
+                timeout=5,
+            )
+            self.has_saved_history = True
+            self.cli.set_session(self.session)
+        except (OSError, ValueError, RuntimeError):
+            self._append("tool", "The command result is visible here. Saving it to conversation history failed.")
+
+    def _has_pending_action(self) -> bool:
+        return bool(self.pending_admin or self.pending_launch or self.pending_user_command)
+
+    def _cancel_action(self) -> None:
+        self.pending_admin = self.pending_launch = self.pending_user_command = None
+        self.status = "Ready"
+        self._append("tool", "Cancelled. No command ran.")
+
+    def _confirm_action(self, answer: str) -> bool:
+        yes = answer in {"y", "yes", "/approve"}
+        if not self._has_pending_action():
+            if answer in {"/approve", "/cancel"}:
+                self._append("tool", "There is no command waiting for permission.")
+                return True
+            return False
+        if not yes and answer not in {"n", "no", "/cancel"}:
+            return False
+        if not yes:
+            self._cancel_action()
+            return True
+
+        admin, launch, user = self.pending_admin, self.pending_launch, self.pending_user_command
+        self.pending_admin = self.pending_launch = self.pending_user_command = None
+        self.status = "Ready"
+        if admin is not None:
+            self._execute_approved_admin(admin)
+        elif launch is not None:
+            self.app.create_background_task(self._launch(launch))
+        elif user is not None:
+            self._execute_approved_user(user)
+        return True
+
+    def _preview_suggested_command(self, explicit: str | None = None) -> None:
+        try:
+            if explicit is None:
+                latest = next((entry["text"] for entry in reversed(self.messages)
+                               if entry["role"] == "assistant" and entry.get("text")), "")
+                shells = re.findall(r"(?ms)^ {0,3}```(?:bash|sh|shell|zsh)[ \t]*\n(.*?)^ {0,3}```[ \t]*$", latest)
+                if len(shells) != 1:
+                    raise ValueError("Paste one command with `/run-user COMMAND` to review it before running.")
+                lines = [line.strip() for line in shells[0].splitlines() if line.strip() and not line.lstrip().startswith("#")]
+                if len(lines) != 1:
+                    raise ValueError("Choose one command from the reply and paste it with `/run-user COMMAND`.")
+                command = lines[0]
+            else:
+                command = explicit
+            argv = self.cli.parse_admin_command(command, from_model=explicit is None)
+            if Path(shlex.split(command)[0]).name.lower() == "sudo":
+                if explicit is not None:
+                    raise ValueError("Use `/run COMMAND` when you want administrator permissions.")
+                self._preview_admin(argv)
+                return
+            self.pending_user_command = argv
+            self.status = "Waiting for Yes / No"
+            self._append("tool", f"Run this command as your user in `{self.workspace}`?\n"
+                         f"```sh\n{shlex.join(argv)}\n```\n**Yes / No**")
+        except (OSError, ValueError) as exc:
+            self._append("error", str(exc))
+
+    def _execute_approved_user(self, argv: list[str]) -> None:
+        self.busy = True
+        self.status = "Running the approved command"
+        self.app.invalidate()
+
+        async def run() -> None:
+            try:
+                with tempfile.TemporaryFile() as log:
+                    process = await asyncio.create_subprocess_exec(
+                        *argv, cwd=self.workspace, start_new_session=True,
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                    )
+                    try:
+                        code = await asyncio.wait_for(process.wait(), timeout=60)
+                    except TimeoutError:
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
+                        await process.wait()
+                        self._append("error", "The command exceeded 60 seconds and was stopped.")
+                        return
+                    log.seek(max(0, log.tell() - 12_000))
+                    from backend.security.trust import trust_layer
+
+                    output, _ = trust_layer.redact_secrets(log.read().decode(errors="replace"))
+                detail = f"The command exited with status {code}."
+                if output.strip():
+                    fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", output)), default=0))
+                    detail += f"\n\n{fence}text\n{output.rstrip()}\n{fence}"
+                self.last_admin_result = f"Last approved user command: {shlex.join(argv)}. Exit status: {code}."
+                self._append("assistant" if code == 0 else "error", detail, model="Command result")
+                await self._save_command_result(argv, code, output.strip())
+            except (OSError, ValueError) as exc:
+                self._append("error", f"I couldn’t run the command. {exc}")
             finally:
                 self.busy = False
                 self.status = "Ready"
@@ -1045,16 +1980,6 @@ class JarvisTUI:
             self.attachments.clear()
             self.status = "Attachments cleared"
             self.app.invalidate()
-            return True
-        if text == "/approve":
-            if self.pending_admin:
-                argv, self.pending_admin = self.pending_admin, None
-                self._execute_approved_admin(argv)
-            elif self.pending_launch:
-                argv, self.pending_launch = self.pending_launch, None
-                self.app.create_background_task(self._launch(argv))
-            else:
-                self._append("assistant", "There’s no action waiting for approval.", model="Local action")
             return True
         if "\n" in text:
             return False
@@ -1089,12 +2014,17 @@ class JarvisTUI:
         return True
 
     def _submit(self) -> None:
+        if self.voice_stop is not None:
+            self.voice_stop.set()
+            return
         if self.busy:
             self.status = "Working · Esc stops the reply" if self.chat_task else "Working"
             self.app.invalidate()
             return
         text = self.buffer.text
+        voice_draft, self.voice_draft = self.voice_draft, False
         self.buffer.reset()
+        self._composer_changed(self.buffer)
         for label, content in self.pastes:
             text = text.replace(label, "\n\n[Pasted content]\n" + content + "\n\n", 1)
         self.pastes.clear()
@@ -1103,21 +2033,44 @@ class JarvisTUI:
             if self.attachments:
                 self.status = "Enter a question about the attached images"
                 self.app.invalidate()
+            elif self.voice_enabled and not self._has_pending_action():
+                self._toggle_listen()
             return
-        if text != "/approve":
-            self.pending_launch = None
-            self.pending_admin = None
-            if self.status == "Waiting for approval":
-                self.status = "Ready"
+        if not voice_draft and self._confirm_action(text.lower().rstrip(".!?")):
+            return
+        if self._has_pending_action():
+            self.pending_launch = self.pending_admin = self.pending_user_command = None
+            self.status = "Ready"
+        calculator = self._calculator_followup(text) if not self.attachments and not text.startswith("/") else None
+        if calculator:
+            self._answer_calculator(text, calculator)
+            return
+        if voice_draft:
+            if not self.attachments and not self.has_saved_history and self._bare_continuation(text):
+                self._history_action("resume", continuation=text)
+            else:
+                self._ask(text, {"plan": "plan", "review": "review"}.get(self.mode, "chat"))
+            return
         if self._local_input(text):
             return
+        if not self.attachments and imagegen.requested_prompt(text):
+            self._ask(text, "chat")
+            return
+        redesign = re.match(
+            r"^(?:/calculator\s+redesign|(?:please\s+)?redesign\s+"
+            r"(?:(?:the|our|my|existing|installed|desktop|qt|gui|localmind)\s+)*calculator)\b",
+            text, re.I,
+        )
         if text in {"/exit", "/quit"}:
             self.app.exit()
-        elif text == "/new":
+        elif text in {"/new", "/clear"}:
+            self._cancel_voice()
             self.session = str(uuid.uuid4())
-            self.cli.set_session(self.session)
+            self.has_saved_history = False
             self.messages.clear()
+            self._clear_selection()
             self.session_title = "New session"
+            self.repository_path = None
             self.context_sources = []
             self.evidence_collected = False
             self.last_artifact = None
@@ -1125,26 +2078,83 @@ class JarvisTUI:
             self.pending_launch = None
             self.last_admin_result = ""
             self.last_usage = self.vision_model = ""
+            self.usage_by_model.clear()
             self.status = "New local session"
             self.app.layout.focus(self.input)
             self.app.invalidate()
+        elif text == "/history" or text.startswith("/history "):
+            self._history_action("list", text[8:].strip())
+        elif text == "/resume" or text.startswith("/resume "):
+            self._history_action("resume", text[7:].strip())
+        elif redesign and not self.attachments:
+            brief = text[redesign.end():].lstrip(" .,:-")
+            self._run(lambda: self.cli.redesign_desktop_calculator(brief), "Calculator redesign", text)
+        elif not self.attachments and not self.has_saved_history and self._bare_continuation(text):
+            self._history_action("resume", continuation=text)
         elif text == "/sidebar":
             self.show_sidebar = not self.show_sidebar
             self.status = "Context sidebar " + ("shown" if self.show_sidebar else "hidden")
             self.app.invalidate()
         elif text == "/mouse":
             self.mouse_support = not self.mouse_support
-            self.status = "TUI mouse wheel " + ("enabled (hold Shift to select)" if self.mouse_support else "disabled (drag-select enabled)")
+            self._clear_selection()
+            self.status = ("Transcript mouse on · drag to select, F4 to copy" if self.mouse_support
+                           else "Terminal-native mouse selection")
             self.app.invalidate()
+        elif text == "/copy selection":
+            self._copy_text(self._selected_text(), empty="Drag over transcript text first.")
+        elif text == "/copy conversation":
+            self._copy_conversation()
         elif text in {"/copy", "/copy code"}:
             self._copy_last_response(code_only=text.endswith(" code"))
         elif text == "/help":
             self._show_help()
+        elif text == "/model" or text.startswith("/model "):
+            self._model_action(text[6:].strip())
+        elif text == "/effort" or text.startswith("/effort "):
+            effort = text[7:].strip().lower()
+            if effort and effort not in EFFORT_LEVELS:
+                self._append("error", "Choose an effort level with `/effort auto|off|low|medium|high`.")
+            else:
+                if effort:
+                    self.reasoning_effort = None if effort == "auto" else effort
+                self._append("tool", f"Reasoning effort · **{self.reasoning_effort or 'auto'}**")
+        elif text == "/usage":
+            self._show_usage()
+        elif text == "/doctor":
+            self._show_doctor()
+        elif text == "/runtime" or text.startswith("/runtime "):
+            self._set_runtime(text[8:].split())
+        elif text == "/skills":
+            skills = jarvis_workflows.list_skills()
+            self._append("tool", "\n".join(f"- **{skill.name}** · {skill.description}" for skill in skills)
+                         or "No local skills are installed. Use `@jarvis skills add PATH`.")
+        elif text.startswith("/skill "):
+            name, _, task = text[7:].strip().partition(" ")
+            if not task.strip():
+                self._append("error", "Use `/skill NAME TASK`.")
+            else:
+                try:
+                    instructions = jarvis_workflows.skill_context(jarvis_workflows.get_skill(name))
+                    self._ask(task.strip(), "chat", skill=instructions)
+                except (OSError, ValueError) as exc:
+                    self._append("error", str(exc))
+        elif text == "/schedule" or text.startswith("/schedule "):
+            self._show_schedules(text[9:].strip())
+        elif text == "/listen":
+            self._toggle_listen()
+        elif text == "/voice" or text.startswith("/voice "):
+            self._voice_command(text[6:].strip())
+        elif text == "/speak":
+            reply = next((message["text"] for message in reversed(self.messages)
+                          if message["role"] == "assistant" and message.get("text")
+                          and message.get("model") not in {"Command result", "Command preview", "Local command"}), "")
+            self._speak(reply)
         elif text == "/test" or text.startswith("/test "):
             self._run(lambda: self.cli.run_approved_test(text[5:].strip() or None), "Project tests", text)
         elif text.startswith("/mode "):
             mode = text[6:].strip().lower()
-            if mode in {"ask", "plan", "build", "review"}:
+            if mode in MODES:
                 self.mode = mode
                 self.status = f"Mode · {mode}"
                 self.app.invalidate()
@@ -1156,11 +2166,6 @@ class JarvisTUI:
             self._show_tools()
         elif text == "/context":
             self._append("assistant", f"Workspace: {self.workspace}\nBranch: {self.branch}\nSession: {self.session}\nMode: {self.mode}\nAgent: selected per request\nModel: {self.model}\nTools: " + ", ".join(str(t.get("id")) for t in self.tools), agent="JARVIS context", model="local runtime")
-        elif not self.attachments and not text.startswith("/") and self._calculator_followup(text):
-            self._append("user", text)
-            self._show_desktop_calculator(
-                launch=bool(re.match(r"^(?:please\s+)?(?:open|launch|start|run)\b", text, re.I)),
-            )
         elif not self.attachments and not text.startswith("/") and self._is_artifact_followup(text):
             self._append("user", text)
             try:
@@ -1176,12 +2181,27 @@ class JarvisTUI:
                 self._append("error", self.cli.display_error(exc))
         elif text == "/status":
             self._show_status()
+        elif text in {"/nizho privacy", "/nizho pulse"}:
+            prompt = {
+                "/nizho privacy": "Show my Nizho privacy status.",
+                "/nizho pulse": "Show my Nizho Pulse health.",
+            }[text]
+            if self.attachments:
+                self._append("error", "Send or clear the pending images before running a Nizho check.")
+            else:
+                self._ask(prompt, "system")
         elif text == "/memory":
             self._show_memory()
         elif text.startswith("/remember "):
             self._remember(text[len("/remember "):])
         elif text.startswith("/run "):
             self._request_admin(text, direct=True)
+        elif text.startswith("/run-user "):
+            self._append("user", text)
+            self._preview_suggested_command(text[10:].strip())
+        elif not self.attachments and re.fullmatch(r"(?:please\s+)?(?:run|execute)\s+(?:that|the (?:last|suggested))\s+command[.!]?", text, re.I):
+            self._append("user", text)
+            self._preview_suggested_command()
         elif text.startswith("/command "):
             self._request_admin(text)
         elif text.startswith("/install "):
@@ -1194,6 +2214,8 @@ class JarvisTUI:
             self._ask(text[8:].strip(), "review")
         elif text.startswith("/build "):
             self._run(lambda: self.cli.create_project(text[7:].strip()), "Build", text)
+        elif standalone_path(text):
+            self._ask(text, {"plan": "plan", "review": "review"}.get(self.mode, "chat"))
         elif text.startswith("/"):
             self._append("error", f"Unknown command {text.split()[0]} · use /help")
         else:
@@ -1216,7 +2238,10 @@ class JarvisTUI:
                 else:
                     self._ask(text, {"ask": "chat", "plan": "plan", "review": "review"}.get(self.mode, "chat"))
 
-    def _ask(self, prompt: str, mode: str) -> None:
+    def _ask(self, prompt: str, mode: str, *, skill: str | None = None) -> None:
+        self._cancel_voice()
+        self._clear_selection()
+        self._follow_transcript = True
         images = tuple(self.attachments)
         self.attachments.clear()
         self.vision_model = ""
@@ -1230,7 +2255,7 @@ class JarvisTUI:
         self.busy = True
         self.status = "Analyzing images locally" if images else "Routing request"
         self.app.invalidate()
-        self.chat_task = self.app.create_background_task(self._stream(prompt, mode, answer, images))
+        self.chat_task = self.app.create_background_task(self._stream(prompt, mode, answer, images, skill=skill))
 
     @staticmethod
     def _read_images(paths: tuple[Path | ClipboardImage, ...]) -> list[str]:
@@ -1256,9 +2281,31 @@ class JarvisTUI:
             raise RuntimeError(str(detail))
 
     async def _stream(self, prompt: str, mode: str, answer: dict[str, str],
-                      images: tuple[Path | ClipboardImage, ...] = ()) -> None:
+                      images: tuple[Path | ClipboardImage, ...] = (), *, skill: str | None = None) -> None:
         payload: dict[str, Any] = {}
         started = time.monotonic()
+        speech = jarvis_voice.SpeechBuffer() if self.voice_enabled else None
+        speech_queue: asyncio.Queue[str | None] | None = None
+
+        def offer_speech(text: str, *, final: bool = False) -> None:
+            nonlocal speech_queue
+            if speech is None or self.model == "Archon CLI":
+                return
+            sentences = speech.feed(text, final=final)
+            if not sentences:
+                return
+            if speech_queue is None:
+                queue: asyncio.Queue[str | None] = asyncio.Queue()
+                speech_queue = queue
+
+                async def utterances():
+                    while (part := await queue.get()) is not None:
+                        yield part
+
+                self._play_speech(lambda: jarvis_voice.speak_stream(utterances()))
+            for sentence in sentences:
+                speech_queue.put_nowait(sentence)
+
         try:
             context = self.cli.git_context()
             if self.last_admin_result:
@@ -1267,6 +2314,14 @@ class JarvisTUI:
                        "context": context,
                        "workspace_id": self.cli.current_workspace_id(),
                        "workspace_path": self.workspace, "stream": True}
+            if self.model_override:
+                payload["chat_model"] = self.model_override
+            if self.reasoning_effort:
+                payload["reasoning_scale"] = self.reasoning_effort
+            if self.runtime_options:
+                payload["runtime_options"] = self.runtime_options.copy()
+            if skill:
+                payload["skill_instructions"] = skill
             vision_usage: dict[str, int] = {}
             async with httpx.AsyncClient(base_url=self.cli.API, timeout=600, trust_env=False) as client:
                 if images:
@@ -1295,10 +2350,11 @@ class JarvisTUI:
                         value = json.loads(line[6:])
                         if event == "meta":
                             self.session = value.get("session_id", self.session)
-                            self.cli.set_session(self.session)
                             self.agent = str(value.get("agent", "auto"))
                             self.model = str(value.get("model", self.model))
                             self.context_sources = [str(source) for source in value.get("context_used", [])]
+                            if "repository_path" in value:
+                                self.repository_path = value["repository_path"]
                             self.evidence_collected = bool(value.get("evidence_collected"))
                             answer["model"] = self.model
                         elif event == "agent":
@@ -1316,7 +2372,9 @@ class JarvisTUI:
                         elif event == "token":
                             self._keep_transcript_bottom()
                             answer.pop("activity", None)
-                            answer["text"] += str(value.get("text", ""))
+                            chunk = str(value.get("text", ""))
+                            answer["text"] += chunk
+                            offer_speech(chunk)
                         elif event == "tool":
                             self._keep_transcript_bottom()
                             detail = f"{value.get('name', 'Tool')} · {value.get('detail') or value.get('status', '')}"
@@ -1329,8 +2387,11 @@ class JarvisTUI:
                             done = True
                             answer["elapsed"] = f"{time.monotonic() - started:.1f}s"
                             self.session = value.get("session_id", self.session)
+                            self.has_saved_history = True
                             self.cli.set_session(self.session)
                             usage = value.get("usage", {})
+                            self._record_usage(self.model, usage)
+                            self._record_usage(self.vision_model, vision_usage)
                             if usage or vision_usage:
                                 input_tokens = usage.get("prompt_tokens", 0) + vision_usage.get("prompt_tokens", 0)
                                 output_tokens = usage.get("completion_tokens", 0) + vision_usage.get("completion_tokens", 0)
@@ -1339,6 +2400,7 @@ class JarvisTUI:
                         self.app.invalidate()
                 if not done:
                     raise RuntimeError("The response ended before JARVIS reported completion.")
+                offer_speech("", final=True)
         except asyncio.CancelledError:
             if images and "image_context" not in payload:
                 self.attachments[:] = images
@@ -1352,6 +2414,8 @@ class JarvisTUI:
             else:
                 answer.update(role="error", text=detail)
         finally:
+            if speech_queue is not None:
+                speech_queue.put_nowait(None)
             answer.pop("activity", None)
             self.busy = False
             self.chat_task = None
@@ -1369,11 +2433,18 @@ class JarvisTUI:
                 result = await run_in_terminal(action, render_cli_done=True)
                 if isinstance(result, dict) and result.get("kind") == "project":
                     self.last_artifact = result
+                    if label == "Calculator redesign":
+                        preview = local_calculator.select_calculator("", [], entry=Path(result["path"]) / "Main.qml")
+                        if preview:
+                            report = preview.describe() + f"\n\nGenerated by **{result['model']}**. Use `/open` to preview it."
+                            self._append("assistant", report, model="Local files")
+                            await self._save_local_turn(prompt, report)
+                            return
                     report = self.cli.describe_project_artifact(result)
                     if any(Path(name).suffix.lower() == ".qml" for name in result.get("files", [])):
                         report += "\n\nUse `/open` to preview launching the Qt Quick app."
                     self._append("assistant", f"Here’s the project and its files.\n\n{report}",
-                                 agent="JARVIS tools", model="Local filesystem")
+                                 agent="JARVIS tools", model=result.get("model") or "Local filesystem")
                 elif isinstance(result, int) and result != 0:
                     self._append("error", f"{label} exited with status {result}.")
                 else:
@@ -1398,6 +2469,135 @@ class JarvisTUI:
             self._append("assistant", text or "No agents registered.", agent="JARVIS agents", model="LocalMind")
         except Exception as exc:
             self._append("error", self.cli.display_error(exc))
+
+    def _model_action(self, selector: str = "") -> None:
+        if selector.lower() == "auto":
+            self.model_override = None
+            self._append("tool", "Model selection · **Automatic**")
+            return
+        self.busy = True
+        self.status = "Checking installed models"
+
+        async def choose() -> None:
+            try:
+                numbered = selector.isascii() and selector.isdecimal() and len(selector) <= 3
+                if not numbered or not self.chat_models:
+                    data = await asyncio.to_thread(self.cli.request, "/api/models", timeout=5)
+                    self.chat_models = self.cli.installed_chat_models(data)
+                if not selector:
+                    selection = self.model_override or "Automatic"
+                    if not self.chat_models:
+                        self._append("tool", "Ollama reported no installed local chat models. Check `/doctor`.")
+                        return
+                    lines = [
+                        f"{i}. **{row['name']}** · {row.get('status', 'installed')}"
+                        for i, row in enumerate(self.chat_models, 1)
+                    ]
+                    self._append("tool", f"### Local chat models\n\nSelected · **{selection}**\n\n"
+                                 + "\n".join(lines) + "\n\nUse `/model NUMBER` or `/model auto`.")
+                    return
+
+                selected = None
+                if numbered and 1 <= int(selector) <= len(self.chat_models):
+                    selected = self.chat_models[int(selector) - 1]
+                elif not numbered:
+                    selected = next((row for row in self.chat_models
+                                     if selector in {row.get("id"), row["name"]}), None)
+                if selected is None:
+                    self._append("error", "Choose an installed chat model from `/model`.")
+                    return
+                self.model_override = selected["name"]
+                self._append("tool", f"Selected **{self.model_override}** for chat replies. Use `/model auto` to reset.")
+            except Exception as exc:
+                self._append("error", self.cli.display_error(exc))
+            finally:
+                self.busy = False
+                self.status = "Ready"
+                self.app.invalidate()
+
+        self.app.invalidate()
+        self.app.create_background_task(choose())
+
+    def _record_usage(self, model: str, usage: dict[str, int]) -> None:
+        prompt = usage.get("prompt_tokens", 0)
+        completion = usage.get("completion_tokens", 0)
+        if model and (prompt or completion):
+            self.usage_by_model.setdefault(model, Counter()).update(prompt=prompt, completion=completion)
+
+    def _set_runtime(self, arguments: list[str]) -> None:
+        if arguments == ["reset"]:
+            self.runtime_options.clear()
+        elif arguments:
+            fields = {"context": "num_ctx", "gpu": "num_gpu"}
+            if len(arguments) != 2 or arguments[0] not in fields:
+                self._append("error", "Use `/runtime context N|auto`, `/runtime gpu N|auto`, or `/runtime reset`.")
+                return
+            field = fields[arguments[0]]
+            value = arguments[1]
+            try:
+                proposed = RuntimeOptions(**{
+                    **self.runtime_options,
+                    field: None if value == "auto" else int(value),
+                })
+            except ValueError:
+                self._append("error", "Choose 1,024–32,768 context tokens or -1–256 GPU layers. Use auto for defaults.")
+                return
+            self.runtime_options = proposed.model_dump(exclude_none=True)
+        context = self.runtime_options.get("num_ctx", "auto")
+        gpu = self.runtime_options.get("num_gpu", "auto")
+        self._append("tool", f"Ollama runtime · context **{context}** · GPU layers **{gpu}**")
+
+    def _show_schedules(self, name: str) -> None:
+        try:
+            if name:
+                data = jarvis_workflows.show_schedule(name)
+                latest = data["last_result"]
+                if latest:
+                    summary = latest.get("summary") or latest.get("error") or latest.get("summary_error")
+                    text = summary or json.dumps(latest["evidence"], indent=2, ensure_ascii=False)
+                else:
+                    text = "This schedule has not run yet."
+                self._append("tool", f"### {name}\n\n{text}")
+                return
+            rows = jarvis_workflows.schedules()
+            lines = [
+                f"- **{row['name']}** · {row['category']} · every {row['interval'] // 60}m"
+                + (" · paused" if not row["enabled"] else "")
+                for row in rows
+            ]
+            self._append("tool", "\n".join(lines) or "No schedules saved. Use `@jarvis schedule add --help`.")
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._append("error", str(exc))
+
+    def _show_usage(self) -> None:
+        if not self.usage_by_model:
+            self._append("tool", "There is no measured token usage in this conversation since you opened it.")
+            return
+        counts = sum(self.usage_by_model.values(), Counter())
+        lines = [
+            f"- **{model}** · {usage['prompt']:,} in · {usage['completion']:,} out"
+            for model, usage in self.usage_by_model.items()
+        ]
+        self._append("tool", "### Tokens since opening this conversation\n\n" + "\n".join(lines)
+                     + f"\n\n**Total** · {counts['prompt']:,} in · {counts['completion']:,} out")
+
+    def _show_doctor(self) -> None:
+        self.busy = True
+        self.status = "Checking the local runtime"
+
+        async def probe() -> None:
+            try:
+                report = await asyncio.to_thread(self.cli.doctor_report)
+                self._append("tool", "### Local runtime checks\n\n" + self.cli.format_doctor(report))
+            except Exception as exc:
+                self._append("error", self.cli.display_error(exc))
+            finally:
+                self.busy = False
+                self.status = "Ready"
+                self.app.invalidate()
+
+        self.app.invalidate()
+        self.app.create_background_task(probe())
 
     def _show_tools(self) -> None:
         try:
@@ -1437,26 +2637,42 @@ class JarvisTUI:
         if code_only:
             blocks = re.findall(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n(.*?)^ {0,3}\1[ \t]*$", last)
             last = blocks[-1][1] if blocks else ""
-        if not last:
-            self.status = "Nothing to copy yet"
+        self._copy_text(last, empty="Nothing to copy yet")
+
+    def _copy_conversation(self) -> None:
+        turns = [
+            ("You" if entry["role"] == "user" else "JARVIS") + "\n" + entry["text"]
+            for entry in self.messages if entry["role"] in {"user", "assistant"} and entry.get("text")
+        ]
+        self._copy_text("\n\n".join(turns), empty="No conversation to copy yet.")
+
+    def _copy_text(self, text: str, *, empty: str) -> None:
+        if not text:
+            self.status = empty
             self.app.invalidate()
             return
-        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        commands = []
+        if os.environ.get("WAYLAND_DISPLAY"):
+            commands.append(["wl-copy", "--type", "text/plain;charset=utf-8"])
+        if os.environ.get("DISPLAY"):
+            commands.extend([["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]])
+        for cmd in commands:
             exe = shutil.which(cmd[0])
             if exe:
                 try:
-                    subprocess.run([exe, *cmd[1:]], input=last, text=True, timeout=3, check=True)
-                    self.status = f"Copied {len(last)} chars to clipboard ({cmd[0]})"
+                    subprocess.run([exe, *cmd[1:]], input=text, text=True, timeout=3,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+                    self.status = f"Copied {len(text)} chars to clipboard ({cmd[0]})"
                     self.app.invalidate()
                     return
                 except (OSError, subprocess.SubprocessError):
                     pass
         # Fallback: OSC 52 terminal clipboard sequence
-        encoded = base64.b64encode(last.encode("utf-8")).decode("ascii")
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
         try:
-            sys.stdout.write(f"\x1b]52;c;{encoded}\x07")
-            sys.stdout.flush()
-            self.status = f"Sent {len(last)} chars to terminal clipboard (OSC 52)"
+            self.app.output.write_raw(f"\x1b]52;c;{encoded}\x07")
+            self.app.output.flush()
+            self.status = f"Sent {len(text)} chars to terminal clipboard (OSC 52)"
         except OSError:
             self.status = "Clipboard tool unavailable (install wl-clipboard or xclip)"
         self.app.invalidate()
@@ -1464,6 +2680,8 @@ class JarvisTUI:
     def run(self) -> None:
         def start() -> None:
             self.app.create_background_task(asyncio.to_thread(self._load_details))
+            if not self.fresh:
+                self._history_action("startup")
 
         self.app.run(pre_run=start)
 

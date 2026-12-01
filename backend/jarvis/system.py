@@ -15,6 +15,7 @@ from typing import Any
 
 import psutil
 
+from backend.jarvis import nizho
 from backend.security.trust import trust_layer
 
 OUTPUT_LIMIT = 24_000
@@ -69,7 +70,7 @@ def platform_context(request: str) -> str:
     if target_nizho:
         facts.append(
             "Nizho target: Fedora bootc, immutable OS image, atomic image updates, KDE Plasma Wayland. "
-            "Read Nizho privacy status through org.nizho.nizhod on the system D-Bus. Keep projects and generated scripts "
+            "Nizho privacy and system health are reported by nizhod and Nizho Pulse. Keep projects and generated scripts "
             "in user space. Prefer a user systemd timer for scheduled work. Deliver OS changes through "
             "the image build and approved update flow. Host tool availability does not prove Nizho availability."
         )
@@ -313,6 +314,8 @@ def desktop() -> dict[str, Any]:
 
 def inspect(category: str) -> dict[str, Any]:
     key = category.lower().replace("-", "_")
+    if key in {"privacy", "pulse"}:
+        return nizho.inspect(key, nizho_host=is_nizho_host())
     if key in {"desktop", "compositor", "window_manager"}:
         return desktop()
     if key in {"process", "processes", "background_processes"}:

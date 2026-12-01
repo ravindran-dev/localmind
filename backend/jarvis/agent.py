@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from backend.jarvis import tools as jarvis_tools
-from backend.runtime.manager import runtime_manager
+from backend.runtime.manager import RuntimeOptions, runtime_manager
 
 _TOOL_NAMES = {"filesystem.list", "filesystem.read"}
 _JSON_FENCE = re.compile(r"```(?:json)?\s*\n([\s\S]*?)\n```", re.I)
@@ -54,22 +54,27 @@ def stream_coding_turn(
     max_tokens: int,
     workspace_path: str,
     reasoning_scale: float | str | None = None,
+    *,
+    runtime_options: RuntimeOptions | None = None,
+    tool_rounds: int = 5,
 ) -> Iterator[dict[str, Any]]:
     """Stream model text and validated local filesystem tool results."""
     schemas = _tool_schemas()
     messages = list(messages)
     seen_calls: set[str] = set()
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
-    for step in range(6):
+    runtime_kwargs = {"runtime_options": runtime_options} if runtime_options else {}
+    for step in range(tool_rounds + 1):
         tool_calls: list[dict[str, Any]] = []
         text_parts: list[str] = []
         done = False
         # Leave the final request for synthesis, even if the model wants more reads.
-        active_tools = schemas if step < 5 else None
+        active_tools = schemas if step < tool_rounds else None
         for line in runtime_manager.chat_stream(
             model_id, messages, max_tokens, 0.2, tools=active_tools,
             reasoning_scale=reasoning_scale if reasoning_scale is not None else "off",
             task_category="coding",
+            **runtime_kwargs,
         ):
             event = json.loads(line)
             if event.get("error"):
