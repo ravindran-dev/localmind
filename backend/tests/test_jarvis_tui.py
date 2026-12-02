@@ -20,6 +20,29 @@ from scripts import jarvis_cli, jarvis_voice
 from scripts.jarvis_tui import ClipboardImage, JarvisTUI, clipboard_image
 
 
+def test_packaged_cli_starts_and_stops_the_user_service(monkeypatch):
+    monkeypatch.setattr(jarvis_cli, "PACKAGED_RUNTIME", True)
+    calls = []
+
+    def request(path, **kwargs):
+        assert path == "/api/health"
+        if not calls:
+            raise ConnectionError("service not running")
+        return {"status": "healthy"}
+
+    def run(argv, **kwargs):
+        assert kwargs["timeout"] == 20
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(jarvis_cli, "request", request)
+    monkeypatch.setattr(jarvis_cli.subprocess, "run", run)
+    jarvis_cli.ensure_backend()
+    jarvis_cli.stop_backend()
+    assert calls == [["/usr/bin/systemctl", "--user", action, "localmind-jarvis.service"]
+                     for action in ("start", "stop")]
+
+
 @pytest.mark.asyncio
 async def test_fork_switches_the_tui_and_copies_only_saved_context(tmp_path, monkeypatch):
     client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))

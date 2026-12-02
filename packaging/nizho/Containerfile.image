@@ -1,0 +1,12 @@
+ARG NIZHO_BASE
+FROM ${NIZHO_BASE}
+RUN test -f /usr/lib/nizho-release
+RUN --mount=type=bind,source=.,target=/run/localmind-packages,ro \
+    set -eu; \
+    set -- /run/localmind-packages/localmind-jarvis-*.rpm; \
+    test "$#" -eq 1; test -f "$1"; \
+    for agent in /run/localmind-packages/nizho-agent-*.rpm; do \
+      if test -f "$agent"; then set -- "$@" "$agent"; fi; \
+    done; \
+    dnf -y --disablerepo='*' install "$@"
+RUN bootc container lint

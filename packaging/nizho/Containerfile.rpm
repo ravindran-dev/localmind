@@ -1,0 +1,21 @@
+FROM docker.io/library/fedora:44 AS build
+ARG FEDORA_MIRROR=https://dl.fedoraproject.org/pub/fedora/linux
+RUN dnf -y --repo=fedora --setopt=fedora.metalink= \
+    --setopt="fedora.baseurl=${FEDORA_MIRROR}/releases/44/Everything/$(uname -m)/os/" \
+    --setopt=install_weak_deps=False install python3 uv rpm-build && dnf clean all
+ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy PYTHONDONTWRITEBYTECODE=1
+WORKDIR /usr/lib/localmind
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --group voice --no-install-project --python /usr/bin/python3
+COPY backend/ backend/
+COPY config/ config/
+COPY scripts/ scripts/
+COPY localmind_sdk/ localmind_sdk/
+COPY public/favicon.svg /package/localmind.svg
+COPY packaging/nizho/ /package/
+RUN .venv/bin/python -c 'import fastapi, faster_whisper, piper, prompt_toolkit' \
+    && rpmbuild -bb --define '_topdir /rpmbuild' /package/localmind-jarvis.spec \
+    && mkdir /out && cp /rpmbuild/RPMS/*/localmind-jarvis-*.rpm /out/
+
+FROM scratch AS rpm
+COPY --from=build /out/ /

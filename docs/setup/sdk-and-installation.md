@@ -1,5 +1,7 @@
 # LocalMind Agent SDK and installation
 
+For an opt-in Nizho OS bootc image, see the [Fedora 44 RPM build and guest checks](nizho-package.md).
+
 ## Install on a development workstation
 
 Prerequisites are Git, `uv`, and the stable Rust toolchain. From any terminal,

@@ -1,0 +1,17 @@
+FROM docker.io/library/fedora:44 AS build
+ARG FEDORA_MIRROR=https://dl.fedoraproject.org/pub/fedora/linux
+RUN dnf -y --repo=fedora --setopt=fedora.metalink= \
+    --setopt="fedora.baseurl=${FEDORA_MIRROR}/releases/44/Everything/$(uname -m)/os/" \
+    --setopt=install_weak_deps=False install cargo gcc rpm-build && dnf clean all
+WORKDIR /source/nizho-agent
+COPY nizho-agent/ ./
+COPY nizho/nizho-pulse/ /source/nizho/nizho-pulse/
+COPY nizho/nizho-shell/nizho-shell-common/ /source/nizho/nizho-shell/nizho-shell-common/
+COPY nizho-agent.spec /package/nizho-agent.spec
+RUN cargo build --locked --release \
+    && target/release/nizho-agent --version \
+    && rpmbuild -bb --define '_topdir /rpmbuild' /package/nizho-agent.spec \
+    && mkdir /out && cp /rpmbuild/RPMS/*/nizho-agent-*.rpm /out/
+
+FROM scratch AS rpm
+COPY --from=build /out/ /

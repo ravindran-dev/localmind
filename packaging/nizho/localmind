@@ -1,0 +1,4 @@
+#!/bin/sh
+umask 077
+export LOCALMIND_SYSTEMD_USER=1 PYTHONDONTWRITEBYTECODE=1
+exec /usr/lib/localmind/.venv/bin/python /usr/lib/localmind/scripts/jarvis_cli.py "$@"

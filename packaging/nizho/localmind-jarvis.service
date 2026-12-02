@@ -1,0 +1,16 @@
+[Unit]
+Description=LocalMind JARVIS local runtime
+After=network.target
+
+[Service]
+Type=exec
+WorkingDirectory=/usr/lib/localmind
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/lib/localmind/.venv/bin/python -m uvicorn backend.main:app --host 127.0.0.1 --port 8420 --no-proxy-headers
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

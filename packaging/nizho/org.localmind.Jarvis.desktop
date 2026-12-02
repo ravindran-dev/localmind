@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=JARVIS
+Comment=Open the local LocalMind assistant
+Exec=/usr/bin/localmind
+TryExec=/usr/bin/localmind
+Icon=org.localmind.Jarvis
+Terminal=true
+Categories=Utility;

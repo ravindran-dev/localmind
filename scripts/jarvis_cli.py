@@ -44,6 +44,8 @@ API = os.environ.get("LOCALMIND_API", "http://127.0.0.1:8420").rstrip("/")
 API_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalAPIRedirectHandler())
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+SYSTEMD_USER_SERVICE = "localmind-jarvis.service"
+PACKAGED_RUNTIME = os.environ.get("LOCALMIND_SYSTEMD_USER") == "1"
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "localmind"
 SESSION = STATE / "current-session"
 MEMORY = STATE / "MEMORY.md"
@@ -315,30 +317,48 @@ def ensure_backend() -> None:
         return
     except Exception:
         pass
-    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    log = (STATE / "backend.log").open("ab")
-    try:
-        process = subprocess.Popen(
-            ["uv", "run", "--project", str(ROOT), "uvicorn", "backend.main:app",
-             "--host", "127.0.0.1", "--port", "8420", "--no-proxy-headers"],
-            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True, close_fds=True,
-        )
-        pid_file = STATE / "backend.pid"
-        pid_file.write_text(f"{process.pid}\n")
-        pid_file.chmod(0o600)
-    except OSError as exc:
-        raise RuntimeError(f"LocalMind backend is unavailable and could not start: {exc}") from exc
+    if PACKAGED_RUNTIME:
+        _backend_service("start")
+    else:
+        STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            with (STATE / "backend.log").open("ab") as log:
+                process = subprocess.Popen(
+                    ["uv", "run", "--project", str(ROOT), "uvicorn", "backend.main:app",
+                     "--host", "127.0.0.1", "--port", "8420", "--no-proxy-headers"],
+                    cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=True, close_fds=True,
+                )
+            pid_file = STATE / "backend.pid"
+            pid_file.write_text(f"{process.pid}\n")
+            pid_file.chmod(0o600)
+        except OSError as exc:
+            raise RuntimeError(f"LocalMind backend is unavailable and could not start: {exc}") from exc
     for _ in range(60):
         try:
             request("/api/health", timeout=1)
             return
         except Exception:
             time.sleep(0.25)
-    raise RuntimeError(f"LocalMind backend did not start. Inspect {STATE / 'backend.log'}")
+    log_hint = f"journalctl --user -u {SYSTEMD_USER_SERVICE}" if PACKAGED_RUNTIME else str(STATE / "backend.log")
+    raise RuntimeError(f"LocalMind backend did not start. Inspect {log_hint}")
+
+
+def _backend_service(action: str) -> None:
+    try:
+        result = subprocess.run(["/usr/bin/systemctl", "--user", action, SYSTEMD_USER_SERVICE],
+                                capture_output=True, text=True, check=False, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"Could not {action} the LocalMind user service: {exc}") from exc
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or f"Could not {action} the LocalMind user service.")
 
 
 def stop_backend() -> None:
+    if PACKAGED_RUNTIME:
+        _backend_service("stop")
+        print("Stopped the LocalMind user service.")
+        return
     pid_file = STATE / "backend.pid"
     try:
         pid = int(pid_file.read_text().strip())
@@ -2466,6 +2486,9 @@ def main() -> int:
             from scripts import jarvis_voice
 
             if args[1:] == ["setup"]:
+                if PACKAGED_RUNTIME:
+                    jarvis_voice.setup_models()
+                    return 0
                 result = subprocess.run(
                     ["uv", "run", "--project", str(ROOT), "--locked", "--group", "voice",
                      "python", str(ROOT / "scripts/jarvis_voice.py"), "setup"],
