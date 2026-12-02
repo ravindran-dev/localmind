@@ -157,6 +157,15 @@ def init_db():
     )
     """)
     cursor.execute("""
+    CREATE TABLE IF NOT EXISTS jarvis_model_usage (
+        message_id INTEGER PRIMARY KEY REFERENCES jarvis_messages(id) ON DELETE CASCADE,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        generation_ms INTEGER NOT NULL
+    )
+    """)
+    cursor.execute("""
     CREATE TABLE IF NOT EXISTS jarvis_index_chunks (
         id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL,

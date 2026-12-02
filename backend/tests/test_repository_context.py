@@ -1,11 +1,12 @@
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from backend.jarvis import agent, repository, tools
-from backend.main import app
+from backend.main import _ensure_jarvis_session, _save_jarvis_turn, app
 from backend.router.engine import router_engine
-from backend.runtime.manager import RuntimeUnavailable
+from backend.runtime.manager import RuntimeUnavailable, runtime_manager
 
 client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))
 
@@ -134,3 +135,51 @@ def test_repo_still_reports_verified_files_if_local_model_is_unavailable(tmp_pat
     assert data["evidence_collected"] is True
     assert "couldn’t complete the analysis" in data["response"]
     assert "README.md" in data["response"] and str(project) in data["response"]
+
+
+def test_chat_recalls_matching_older_turns_only_from_active_conversation(monkeypatch):
+    offline_route(monkeypatch)
+    current, other = str(uuid4()), str(uuid4())
+    _ensure_jarvis_session(current, "Project discussion")
+    _ensure_jarvis_session(other, "Separate discussion")
+    _save_jarvis_turn(current, ("Earlier notes. " * 70) + "For atlas-gateway use port 9201.",
+                      "Recorded the port.", "local model")
+    _save_jarvis_turn(current, "Compare pears and apples", "Orchard details", "local model")
+    _save_jarvis_turn(other, "For atlas-gateway use port 9909.", "Off-session detail", "local model")
+    for index in range(7):
+        _save_jarvis_turn(current, f"Unrelated music topic {index}", "Jazz", "local model")
+    captured = []
+
+    def reply(_model, messages, *_args, **_kwargs):
+        captured.append(messages)
+        return {"response": "A local reply", "model": "local model", "promptTokens": 23, "completionTokens": 3}
+
+    monkeypatch.setattr(runtime_manager, "chat", reply)
+    request = {"prompt": "Remind me about atlas-gateway", "session_id": current}
+    answer = client.post("/api/jarvis/chat", json=request).raise_for_status().json()
+    assert "matching earlier turns from this local session" in answer["context_used"]
+    context = captured[-1][0]["content"]
+    assert "For atlas-gateway use port 9201" in context
+    assert "9909" not in context and "Orchard details" not in context
+    assert len(captured[-1]) == 14
+    current_path = f"/api/jarvis/sessions/{current}"
+    fork = client.post(f"{current_path}/fork", json={}).json()["session"]["id"]
+    client.post("/api/jarvis/chat", json={**request, "session_id": fork}).raise_for_status()
+    assert "For atlas-gateway use port 9201" in captured[-1][0]["content"]
+    for session in (current, other, fork):
+        client.delete(f"/api/jarvis/sessions/{session}")
+
+
+def test_failed_lookup_preserves_previous_checkout(tmp_path, monkeypatch):
+    project = checkout(tmp_path)
+    offline_route(monkeypatch)
+    session = str(uuid4())
+    _ensure_jarvis_session(session, "Inspect Keynix")
+    repository.remember(session, repository.Repository(project, "Read Keynix"))
+    response = client.post("/api/jarvis/chat", json={
+        "prompt": f"Inspect the repository at {tmp_path / 'missing'}", "session_id": session,
+    }).raise_for_status().json()
+    assert response["evidence_collected"] is False
+    assert response["repository_path"] == str(project)
+    assert repository.recalled(session).root == project
+    client.delete(f"/api/jarvis/sessions/{session}")

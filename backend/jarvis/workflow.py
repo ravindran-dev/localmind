@@ -49,6 +49,7 @@ _NIZHO_NATIVE_AREAS = {
         r"(?:browser|firefox) sandbox|firewall|nizhod)\b", re.I,
     ),
     "pulse": re.compile(r"\b(?:nizho pulse|pulse health|system health|reliability status)\b", re.I),
+    "agent_audit": re.compile(r"\b(?:nizho[- ]agent(?:'s)? audit(?: log| chain)?|nizho audit (?:log|chain))\b", re.I),
 }
 
 _SYSTEM_AREAS = {

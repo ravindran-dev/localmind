@@ -63,7 +63,10 @@ def test_archon_review_is_single_use_and_tied_to_command(monkeypatch):
     from backend.jarvis import package_actions
 
     calls = []
-    monkeypatch.setattr(package_actions, "_plan", lambda names: ("sample\n", "/usr/bin/archon", names))
+    monkeypatch.setattr(package_actions, "host_backend", lambda: "arch")
+    monkeypatch.setattr(package_actions, "_plan", lambda names: (
+        "│  1 package · 1 official · 0 AUR\n│    sample  1.2.0", "/usr/bin/archon", names,
+    ))
     monkeypatch.setattr(package_actions, "trusted_system_executable", lambda name: "/usr/bin/" + name)
 
     def run(argv, **kwargs):
@@ -74,6 +77,7 @@ def test_archon_review_is_single_use_and_tied_to_command(monkeypatch):
     with pytest.raises(ValueError, match="Invalid Arch package"):
         package_actions._normalize_packages(["--example"])
     plan = package_actions.prepare(["sample"])
+    assert plan["command"] == ["/usr/bin/pkexec", "/usr/bin/archon", "install", "--yes", "sample"]
     assert package_actions.execute(["sample"], plan["plan_hash"])["success"]
     assert calls == [plan["command"]]
     with pytest.raises(PermissionError, match="already used"):
@@ -464,6 +468,39 @@ def test_jarvis_stream_surfaces_local_model_failure_and_agent_state(monkeypatch)
     assert "qwen3.5:4b" in response.text and "model not found" in response.text
     assert "event: error" in response.text
     client.delete(f"/api/jarvis/sessions/{session_id}")
+
+
+def test_jarvis_stats_count_completed_generations_once_across_forks(monkeypatch):
+    source = "stats-test-session"
+    path = f"/api/jarvis/sessions/{source}"
+    model = "stats-fixture:4b"
+    monkeypatch.setattr(jarvis_graph, "invoke", lambda *a, **k: {
+        "model_id": "general", "model_name": model, "category": "general",
+    })
+    monkeypatch.setattr(runtime_manager, "chat", lambda *a, **k: {
+        "model": model, "response": "Local reply", "promptTokens": 12, "completionTokens": 5,
+    })
+    monkeypatch.setattr(runtime_manager, "chat_stream", lambda *a, **k: iter((json.dumps({
+        "model": model, "message": {"content": "Local reply"}, "done": True,
+        "prompt_eval_count": 20, "eval_count": 7,
+    }),)))
+
+    def stats():
+        rows = client.get("/api/jarvis/stats").json()["models"]
+        return next((row for row in rows if row["model"] == model), None)
+
+    payload = {"prompt": "A simple question", "session_id": source}
+    assert client.post("/api/jarvis/chat", json=payload).status_code == 200
+    assert "event: done" in client.post("/api/jarvis/chat", json={**payload, "stream": True}).text
+    report = stats()
+    assert report["turns"] == 2 and report["mean_ms"] >= 0
+    assert report["prompt_tokens"] == 32 and report["completion_tokens"] == 12
+
+    fork = client.post(f"{path}/fork", json={}).json()["session"]["id"]
+    assert stats() == report
+    client.delete(path)
+    assert stats() is None
+    client.delete(f"/api/jarvis/sessions/{fork}")
 
 
 def test_jarvis_disk_usage_terminal_renderer_uses_scannable_table(capsys):

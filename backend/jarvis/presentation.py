@@ -6,6 +6,19 @@ import re
 from typing import Any
 
 
+def model_stats_markdown(models: list[dict[str, Any]]) -> str:
+    if not models:
+        return "No measured JARVIS chat turns are saved yet."
+    lines = ["### Local model usage", ""]
+    for row in models:
+        noun = "turn" if row["turns"] == 1 else "turns"
+        lines.append(
+            f"- **{row['model']}** · {row['turns']:,} {noun} · {row['prompt_tokens']:,} in · "
+            f"{row['completion_tokens']:,} out · {row['mean_ms'] / 1000:.2f}s mean model response time"
+        )
+    return "\n".join(lines)
+
+
 def nizho_update_markdown(evidence: dict[str, Any]) -> str | None:
     if evidence.get("kind") != "nizho_bootc":
         return None
@@ -29,6 +42,19 @@ def _nizho_text(value: str) -> str:
 def nizho_status_markdown(evidence: dict[str, Any]) -> str | None:
     """Render only normalized facts, including independently available native checks."""
     kind = evidence.get("kind")
+    if kind == "nizho_agent_audit":
+        if not evidence["available"]:
+            return f"**Nizho agent audit is unavailable.** {evidence['error']}"
+        match evidence["status"]:
+            case "verified":
+                entries = evidence["entries"]
+                noun = "entry" if entries == 1 else "entries"
+                summary = f"Hash chain verified across {entries:,} {noun}."
+            case "invalid":
+                summary = f"**Hash chain verification failed** at line {evidence['line']:,}."
+            case _:
+                summary = "The audit log has no entries to verify."
+        return f"### Nizho agent audit\n\n{summary}\n\nSource `nizho-agent log verify`."
     if kind not in {"nizho_privacy", "nizho_pulse"}:
         return None
     title = "Nizho privacy" if kind == "nizho_privacy" else "Nizho Pulse health"

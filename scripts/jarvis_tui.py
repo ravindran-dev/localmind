@@ -1437,11 +1437,15 @@ class JarvisTUI:
             "- `/copy` copies the last reply · `/copy code` copies its last code block · `/copy conversation` copies the chat.\n"
             "- Type **/** to search commands. Use **↑/↓** to move, **Enter** to pick, **Tab** to insert, and **Esc** to close.\n"
             "- **F5** or `/history` opens saved conversations. Type a title or ID to filter. Use `/new` to start fresh.\n"
+            "- `/fork [TITLE]` continues in a separate copy of the current conversation.\n"
             "- **F6** or `/model` lists installed chat models. Use `/model NUMBER`, `/model NAME`, or `/model auto`.\n"
             "- `/effort auto|off|low|medium|high` sets reasoning effort. `/usage` shows measured tokens. `/doctor` checks the runtime.\n"
+            "- `/stats` compares local models by saved token counts and generation time.\n"
             "- `/runtime context N` and `/runtime gpu N` tune the current terminal. `/runtime reset` restores defaults.\n"
             "- `/skills` lists local skills. Use `/skill NAME TASK` to select one. `/schedule` lists scheduled checks.\n"
             "- `/nizho privacy` and `/nizho pulse` show live status on Nizho OS.\n"
+            "- `/nizho audit` verifies the Nizho agent’s local audit chain.\n"
+            "- `/archon status`, `/archon search QUERY`, and `/archon plan PACKAGE` inspect package support.\n"
             "- **F7** starts or stops voice input. `/voice on` speaks replies and `/speak` reads the latest reply aloud.\n"
             "### Local actions\n"
             "- **F3** or `/image` attaches the clipboard image. `/image PATH` attaches a file. `/images clear` clears attachments.\n"
@@ -1578,6 +1582,35 @@ class JarvisTUI:
                     self._ask(continuation, "chat")
 
         self.app.create_background_task(load())
+
+    def _fork_conversation(self, title: str) -> None:
+        if not self.has_saved_history:
+            self._append("tool", "Send a message or use `/history` to open a saved conversation first.")
+            return
+        if self.attachments:
+            self._append("tool", "Send or clear the pending images before forking this conversation.")
+            return
+        source = self.session
+        self.busy = True
+        self.status = "Forking conversation"
+        self.app.invalidate()
+
+        async def fork() -> None:
+            try:
+                payload = await asyncio.to_thread(
+                    self.cli.request, f"/api/jarvis/sessions/{quote(source, safe='')}/fork", {"title": title},
+                )
+                if not self._restore_conversation(payload):
+                    raise RuntimeError("The fork returned no saved messages.")
+                self.status = "Conversation forked"
+            except Exception as exc:
+                self.status = "Fork unavailable"
+                self._append("error", self.cli.display_error(exc))
+            finally:
+                self.busy = False
+                self.app.invalidate()
+
+        self.app.create_background_task(fork())
 
     def _voice_command(self, option: str) -> None:
         checks = jarvis_voice.readiness()
@@ -2086,6 +2119,8 @@ class JarvisTUI:
             self._history_action("list", text[8:].strip())
         elif text == "/resume" or text.startswith("/resume "):
             self._history_action("resume", text[7:].strip())
+        elif text == "/fork" or text.startswith("/fork "):
+            self._fork_conversation(text[5:].strip())
         elif redesign and not self.attachments:
             brief = text[redesign.end():].lstrip(" .,:-")
             self._run(lambda: self.cli.redesign_desktop_calculator(brief), "Calculator redesign", text)
@@ -2121,6 +2156,8 @@ class JarvisTUI:
                 self._append("tool", f"Reasoning effort · **{self.reasoning_effort or 'auto'}**")
         elif text == "/usage":
             self._show_usage()
+        elif text == "/stats":
+            self._show_model_stats()
         elif text == "/doctor":
             self._show_doctor()
         elif text == "/runtime" or text.startswith("/runtime "):
@@ -2181,10 +2218,13 @@ class JarvisTUI:
                 self._append("error", self.cli.display_error(exc))
         elif text == "/status":
             self._show_status()
-        elif text in {"/nizho privacy", "/nizho pulse"}:
+        elif text == "/archon" or text.startswith("/archon "):
+            self._show_archon(text.split()[1:])
+        elif text in {"/nizho privacy", "/nizho pulse", "/nizho audit"}:
             prompt = {
                 "/nizho privacy": "Show my Nizho privacy status.",
                 "/nizho pulse": "Show my Nizho Pulse health.",
+                "/nizho audit": "Verify the Nizho agent audit chain.",
             }[text]
             if self.attachments:
                 self._append("error", "Send or clear the pending images before running a Nizho check.")
@@ -2206,7 +2246,8 @@ class JarvisTUI:
             self._request_admin(text)
         elif text.startswith("/install "):
             package = self.cli.package_install_request("install " + text[9:].strip())
-            action = (lambda: self.cli.install_with_archon(package)) if package else (lambda: self.cli.install_dependencies_with_agent(text[9:].strip()))
+            action = ((lambda: self.cli.install_with_archon(package, session_id=self.session)) if package
+                      else (lambda: self.cli.install_dependencies_with_agent(text[9:].strip(), session_id=self.session)))
             self._run(action, "Archon install", text)
         elif text.startswith("/plan "):
             self._ask(text[6:].strip(), "plan")
@@ -2226,9 +2267,9 @@ class JarvisTUI:
             else:
                 package = self.cli.package_install_request(text)
                 if package:
-                    self._run(lambda: self.cli.install_with_archon(package), "Archon install", text)
+                    self._run(lambda: self.cli.install_with_archon(package, session_id=self.session), "Archon install", text)
                 elif self.cli.is_install_request(text):
-                    self._run(lambda: self.cli.install_dependencies_with_agent(text), "Dependency analysis", text)
+                    self._run(lambda: self.cli.install_dependencies_with_agent(text, session_id=self.session), "Dependency analysis", text)
                 elif self.cli.is_script_request(text):
                     self._run(lambda: self.cli.create_script(text), "Script agent", text)
                 elif self.cli.is_system_action_request(text):
@@ -2598,6 +2639,33 @@ class JarvisTUI:
 
         self.app.invalidate()
         self.app.create_background_task(probe())
+
+    def _show_model_stats(self) -> None:
+        from backend.jarvis.presentation import model_stats_markdown
+
+        try:
+            report = self.cli.request("/api/jarvis/stats", timeout=5)
+            self._append("tool", model_stats_markdown(report["models"]))
+        except Exception as exc:
+            self._append("error", self.cli.display_error(exc))
+
+    def _show_archon(self, arguments: list[str]) -> None:
+        self.busy = True
+        self.status = "Reading Archon package data"
+
+        async def read_report() -> None:
+            try:
+                report = await asyncio.to_thread(self.cli.archon_report, arguments)
+                output = self.cli.format_archon_report(report)
+                self._append("tool", "### Archon\n\n" + "\n".join("    " + line for line in output.splitlines()))
+            except Exception as exc:
+                self._append("error", self.cli.display_error(exc))
+            finally:
+                self.busy = False
+                self.status = "Ready"
+                self.app.invalidate()
+
+        self.app.create_background_task(read_report())
 
     def _show_tools(self) -> None:
         try:

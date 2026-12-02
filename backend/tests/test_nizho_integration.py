@@ -126,3 +126,30 @@ def test_unavailable_native_checks_do_not_use_a_model_or_mark_a_schedule_success
     monkeypatch.setattr(jarvis_cli, "request", request)
     assert jarvis_cli.print_system("privacy", as_json=True) == 1
     assert json.loads(capsys.readouterr().out)["available"] is False
+
+
+@pytest.mark.parametrize(("payload", "exit_code", "available", "summary"), [
+    ({"schema_version": 1, "status": "verified", "entries": 5}, 0, True, "across 5 entries"),
+    ({"schema_version": 1, "status": "empty"}, 0, True, "no entries"),
+    ({"schema_version": 1, "status": "invalid", "line": 3}, 1, True, "failed** at line 3"),
+    ({"schema_version": 1, "status": "unavailable"}, 1, False, "could not read"),
+    ({"schema_version": 2, "status": "verified", "entries": 8}, 0, False, "supported audit report"),
+])
+def test_nizho_agent_audit_is_read_only_and_works_without_ollama(monkeypatch, payload, exit_code, available, summary):
+    monkeypatch.setattr(system, "is_nizho_host", lambda *args: False)
+    monkeypatch.setattr(nizho, "trusted_system_executable", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(router_engine, "resolve_route", lambda *a, **k: pytest.fail("Ollama lookup"))
+
+    def run(argv, **kwargs):
+        assert argv == ["/usr/bin/nizho-agent", "log", "verify", "--json"]
+        assert kwargs["stdin"] == subprocess.DEVNULL and kwargs["timeout"] == 5
+        return subprocess.CompletedProcess(argv, exit_code, stdout=json.dumps(payload).encode(),
+                                           stderr=b"untrusted diagnostic")
+
+    monkeypatch.setattr(nizho.subprocess, "run", run)
+    audit = client.get("/api/jarvis/system/agent_audit").raise_for_status().json()
+    assert audit["available"] == available
+    answer = client.post("/api/jarvis/chat", json={"prompt": "Verify the Nizho agent audit chain."}).json()
+    assert answer["evidence_collected"] == available
+    assert summary in answer["response"] and "untrusted diagnostic" not in answer["response"]
+    assert answer["usage"] == {"prompt_tokens": 0, "completion_tokens": 0}

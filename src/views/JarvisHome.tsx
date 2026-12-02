@@ -145,22 +145,15 @@ export const JarvisHome: React.FC = () => {
     setPrompt(''); setBusy(true); setError(''); setActivity([]); setExecutionInfo(null);
     setMessages(previous => [...previous, {role: 'user', content: text}, {role: 'assistant', content: ''}]);
     try {
-      const packageMatch = text.match(/\binstall\s+(?:(?:the|package)\s+)?([A-Za-z0-9@._+-]{1,128})\s+(?:using|with|via)\s+archon\b/i);
-      if (packageMatch) {
-        const invocation = await invokeTool('package.install', {package: packageMatch[1]}, 'package_manager');
-        const plan = invocation.permission_request;
-        if (!plan) throw new Error('Archon did not return an approval request.');
-        if (invocation.session_id) updateSession(invocation.session_id);
-        setPackagePlan(plan); setPackageResult('');
-        setMessages(previous => [...previous.slice(0, -1), {role: 'assistant', content: `Archon resolved ${plan.package}. Review the package plan and approve it before any system change.`}]);
-        return;
-      }
       const requestPrompt = mode === 'code'
         ? `Draft a reviewable unified Git diff for this request. Return the diff only, using repository-relative paths. Do not claim to edit or apply files, run commands, or execute tests. Keep the patch limited to the request and relevant indexed workspace context.\n\nRequest: ${text}`
         : text;
       const response = await fetch(`${API}/api/jarvis/chat`, {method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({prompt: requestPrompt, session_id: session, mode, workspace_id: workspaceId, stream: true})});
-      if (!response.ok || !response.body) throw new Error(`JARVIS request failed (HTTP ${response.status})`);
+      if (!response.ok || !response.body) {
+        const problem = await response.json().catch(() => ({}));
+        throw new Error(typeof problem.detail === 'string' ? problem.detail : `JARVIS request failed (HTTP ${response.status})`);
+      }
       const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ''; let event = '';
       while (true) {
         const {done, value} = await reader.read(); if (done) break;
@@ -179,6 +172,10 @@ export const JarvisHome: React.FC = () => {
             return [...next, {name: payload.name, status: payload.status, detail: payload.detail}];
           });
           if (event === 'token') setMessages(previous => previous.map((item, index) => index === previous.length - 1 ? {...item, content: item.content + payload.text} : item));
+          if (event === 'tool_request' && payload.plan_hash && payload.package) {
+            setPackagePlan(payload);
+            setPackageResult('');
+          }
           if (event === 'error') throw new Error(payload.error);
         }
       }

@@ -24,8 +24,9 @@ LocalMind serves JARVIS through the same loopback FastAPI and Ollama gateway use
 | `@jarvis system privacy [--json]` | Read live DNS-over-TLS, privacy score, and privacy settings from the running Nizho daemon. |
 | `@jarvis system pulse [--json]` | Read the Nizho Pulse health verdict, findings, and available telemetry. |
 | `@jarvis system drivers|network|storage|services|logs` | Run bounded, fixed read-only diagnostics and print their observed output. |
-| `@jarvis install <package> [using archon]` | A single explicit package name routes directly to Archon by default, shows its resolved plan, then waits for approval before OS authentication. The plan is checked again before execution. |
-| `@jarvis install <dependency request>` | The Dependency Analysis Agent inspects the active project manifests, host toolchains, and installed Arch package inventory with the local coding model. It proposes evidenced missing OS packages, then asks Archon to resolve the batch and waits for one approval. |
+| `@jarvis archon status\|search QUERY\|plan PACKAGE` | Check the detected backend and approval method, search the catalogue, or preview an install. Add `--json` for machine-readable output. |
+| `@jarvis install <package> [using archon]` | Review an Arch package or one Nizho system Flatpak app and approve installation through the host’s Archon flow. |
+| `@jarvis install <dependency request>` | On Arch, analyze the active conversation’s selected checkout or current workspace. JARVIS checks proposed package names against pacman’s installed inventory before asking Archon to resolve the missing packages. |
 | `@jarvis updates check` | Run `checkupdates`; it does not apply updates. |
 | `@jarvis packages diagnose` | Run read-only `pacman -Dk` and orphan listing. |
 | `@jarvis ports inspect` | Inspect listening sockets with `ss`. |
@@ -167,6 +168,12 @@ in the sidebar, reads a bounded set of files, and remembers the checkout for
 related questions in that conversation. An explicit path resolves duplicate
 checkout names. You can also give a parent directory and checkout name or
 paste the checkout path on its own to carry on with the previous repo request.
+A failed lookup leaves the last successfully selected checkout available.
+
+JARVIS starts with up to 12 recent saved messages and can pull short excerpts from
+up to two older turns that match the current topic. For best results, name the
+file, app, error, or feature you want to revisit. Recall searches only the active
+conversation and uses the saved text without a separate model or embedding call.
 
 JARVIS memory lives at `${XDG_STATE_HOME:-~/.local/state}/localmind/MEMORY.md` with user-only file permissions. The backend keeps it shared across terminal, desktop, and SDK sessions. It stores explicit notes, the most recent redacted conversation excerpts, and the last active workspace; it is injected as untrusted context and does not train or modify model weights. SQLite keeps the saved conversation. Redacted image observations and recorded command results remain available to later turns in that same session.
 
@@ -178,6 +185,14 @@ Install and run LocalMind as your normal desktop user. The launcher and
 conversation state use the user’s home and XDG directories. Native checks
 read the same system D-Bus services used by the Nizho Dashboard.
 
+Use `/archon status` to check whether Nizho’s system Flatpak service is available.
+`/archon search Firefox` lists application references. `/archon plan org.mozilla.firefox`
+previews the resolved operations, and `/install org.mozilla.firefox` opens
+Archon’s terminal review and the service’s PolicyKit authorization. If an app
+ID is ambiguous, copy the full `app/ID/ARCH/BRANCH` from search. These commands
+manage system Flatpak apps. OS build dependencies and RPMs belong in the bootc
+image workflow.
+
 Ask “Is DNS-over-TLS enabled?” or “Show my Nizho Pulse health” in chat, or use
 `/nizho privacy` and `/nizho pulse`. These replies come directly from the OS
 observations and use zero model tokens. An unavailable or stale service is
@@ -185,8 +200,29 @@ reported explicitly. The `--json` commands return structured data and exit
 with status 1 when observations are unavailable. Use `@jarvis updates check`
 for the current bootc deployment snapshot.
 
+Use `/nizho audit` or `@jarvis system audit --json` to verify the Nizho agent’s
+audit log for the desktop user running LocalMind. Install a current build of
+`nizho-agent` in an administrator-controlled directory such as `/usr/local/bin`.
+The result shows an empty log, the number of verified entries, the first
+invalid line, or an unavailable check. Verification detects broken links and
+modified entries. A fully rewritten chain can still verify. Audit entries stay
+in the agent’s log, and the check uses zero model tokens.
+
 The existing user scheduler also accepts `--check privacy` and `--check pulse`.
 Leave the optional summary unset to record scheduled observations without a model.
+
+### Conversation forks and local model stats
+
+Run `/fork [TITLE]` inside a saved conversation to continue in a separate copy.
+The copy keeps saved messages, repository selection, and text observations from
+past images. It starts with a fresh approval state. Use `/history` to reopen the
+original.
+
+Use `/stats` or `@jarvis stats --json` for saved model turn counts, input and
+output tokens, and mean model response time across conversations. Response time
+includes model loading when Ollama starts cold. LocalMind records completed
+text-model turns from this version onward. Forked messages count only once, and
+deleting the original session removes its measurements.
 
 ## Models and observed capabilities
 
@@ -233,7 +269,7 @@ The detected host is an x86_64 Arch Linux system with a 12-thread CPU, 16 GiB RA
 
 - The current LangGraph assistant graph classifies requests, selects a bounded system collector for drivers, network, storage, services, logs, ports, updates, packages, processes, or general health, gathers that evidence, and checkpoints state. ReproLens remains the existing specialized multi-step workflow. The full set of independent specialist agents, parallel investigator aggregation, and general-purpose human-interrupt/resume workflows requested for JARVIS are not yet implemented.
 - The Agents & Graphs view and `/api/jarvis/agents` endpoint display the currently implemented request router and ReproLens nodes and edges, with installed model aliases reported from the live Ollama registry. This catalog does not imply that the larger proposed specialist roster has been implemented.
-- System collectors are read-only. Archon package installs use a reviewed plan and OS Polkit authorization. Explicit system action requests can route to the command agent and run a single displayed argv command through `sudo`; the JARVIS backend and model remain under the normal user account.
+- System collectors are read-only. Archon package installs use a reviewed plan and the host’s authentication flow. Explicit system action requests can route to the command agent and run a single displayed argv command through `sudo`. The JARVIS backend and model run under the normal user account.
 - The model cannot directly execute tools or receive a password. `sudo` owns authentication and decides when its cached authorization has expired; LocalMind never reads or stores credentials.
 - Coding Build is a generated-patch workflow in an isolated Git worktree, not an autonomous edit/test loop. It refuses dirty repositories. It does not run tests or build commands.
 - Repository retrieval is an opt-in SQLite cosine index; there is no incremental watcher or index UI picker. Desktop chat and terminal share persisted session IDs, but the desktop app does not yet expose the CLI's repository index or coding approval flow.

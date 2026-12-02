@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 from backend.security.executables import trusted_system_executable
@@ -25,6 +26,39 @@ _PULSE_PROPERTIES = {
     "Health": "s", "Summary": "s", "CpuUtil": "d", "MemPct": "d",
     "TempMax": "d", "Findings": "a(sss)",
 }
+
+
+def inspect_agent_audit() -> dict[str, Any]:
+    result = {"category": "agent_audit", "kind": "nizho_agent_audit", "source": "nizho-agent log verify",
+              "observed_at": time.time(), "available": False}
+    try:
+        executable = trusted_system_executable("nizho-agent")
+    except RuntimeError:
+        return {**result, "error": "Install the current nizho-agent in a system bin directory to verify its log."}
+    try:
+        process = subprocess.run(
+            [executable, "log", "verify", "--json"], stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=5, check=False, env={"HOME": str(Path.home()), "LC_ALL": "C"},
+        )
+    except subprocess.TimeoutExpired:
+        return {**result, "error": "The audit check exceeded its five-second limit."}
+    except OSError:
+        return {**result, "error": "Could not start the local Nizho agent."}
+    try:
+        report = json.loads(process.stdout) if len(process.stdout) <= 1024 else None
+    except (ValueError, UnicodeError):
+        report = None
+    if isinstance(report, dict) and type(report.get("schema_version")) is int and report["schema_version"] == 1:
+        status = report.get("status")
+        if process.returncode == 0 and status == "empty":
+            return {**result, "available": True, "status": status}
+        if process.returncode == 0 and status == "verified" and type(report.get("entries")) is int and report["entries"] > 0:
+            return {**result, "available": True, "status": status, "entries": report["entries"]}
+        if process.returncode == 1 and status == "invalid" and type(report.get("line")) is int and report["line"] > 0:
+            return {**result, "available": True, "status": status, "line": report["line"]}
+        if process.returncode == 1 and status == "unavailable":
+            return {**result, "error": "The Nizho agent could not read its audit log or configuration."}
+    return {**result, "error": "The installed Nizho agent did not return a supported audit report."}
 
 
 def _plain_text(value: str) -> str:

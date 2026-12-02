@@ -50,6 +50,11 @@ The launcher starts LocalMind on demand at `http://127.0.0.1:8420`. Ollama runs 
 | Write a shell script | `@jarvis script "Summarize disk usage and report the largest directories"` |
 | Inspect the host | `@jarvis system health` or `@jarvis system processes` |
 | Inspect Nizho OS | `@jarvis system privacy` or `@jarvis system pulse` |
+| Inspect package support | `/archon status`, `/archon search QUERY`, or `/archon plan PACKAGE` |
+| Install with Archon | `/install ripgrep` on Arch or `/install org.mozilla.firefox` on Nizho |
+| Verify the Nizho agent audit log | `/nizho audit` or `@jarvis system audit --json` |
+| Fork a saved conversation | `/fork Optional title` |
+| Compare local model usage | `/stats` or `@jarvis stats --json` |
 | Index a project | Run `@jarvis index` from the project directory after pulling the embeddings model. |
 
 ### Terminal shortcuts
@@ -80,6 +85,8 @@ GGUF loader and model weights in user space. The downloads total about 6.7 GB.
 ### Nizho and desktop apps
 
 JARVIS distinguishes the Linux host it can inspect from a Nizho target named in your request. On Nizho, it reads the system’s published bootc deployment status and identifies stale snapshots.
+
+The audit check uses an installed `nizho-agent` with support for `log verify --json`. It shows the hash-chain result and keeps audit entries private. See the [terminal guide](docs/setup/jarvis-terminal-agent.md#nizho-os) for the installation requirement and report details.
 
 With Qt 6 and Qt Quick available, this request creates a calculator project in the current directory.
 

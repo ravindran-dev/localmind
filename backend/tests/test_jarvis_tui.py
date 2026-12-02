@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -12,11 +13,56 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.utils import get_cwidth
 
-from backend.jarvis import calculator
-from backend.main import app
+from backend.jarvis import calculator, repository
+from backend.main import _ensure_jarvis_session, _save_jarvis_turn, _session_messages, app
 from backend.runtime.manager import runtime_manager
 from scripts import jarvis_cli, jarvis_voice
 from scripts.jarvis_tui import ClipboardImage, JarvisTUI, clipboard_image
+
+
+@pytest.mark.asyncio
+async def test_fork_switches_the_tui_and_copies_only_saved_context(tmp_path, monkeypatch):
+    client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 50000))
+    source = str(uuid.uuid4())
+    path = f"/api/jarvis/sessions/{source}"
+    assert client.post(f"{path}/fork", json={}).status_code == 404
+    _ensure_jarvis_session(source, "Initial chat")
+    assert client.post(f"{path}/fork", json={}).status_code == 409
+    _save_jarvis_turn(source, "Look at this screenshot", "Visible labels", "local model",
+                      image_context="A screenshot of the original calculator.")
+    repository.remember(source, repository.Repository(tmp_path, "Check the calculator"))
+    original = client.get(path).json()
+    active = []
+
+    def request(route, data=None, **_kwargs):
+        response = client.post(route, json=data) if data is not None else client.get(route)
+        return response.raise_for_status().json()
+
+    monkeypatch.setattr(jarvis_cli, "request", request)
+    monkeypatch.setattr(jarvis_cli, "set_session", active.append)
+    with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+        tui = JarvisTUI(jarvis_cli)
+        assert tui._restore_conversation(original)
+        tui.buffer.text = "/fork A different design"
+        tui._submit()
+        async with asyncio.timeout(3):
+            while tui.busy:
+                await asyncio.sleep(0.01)
+        assert tui.status == "Conversation forked"
+        branch = tui.session
+        assert branch != source and active == [source, branch]
+        assert tui.session_title == "A different design"
+        assert tui.pending_admin is None and tui.pending_launch is None
+
+    branch_url = f"/api/jarvis/sessions/{branch}"
+    assert _session_messages(branch) == _session_messages(source)
+    assert client.get(branch_url).json()["messages"] == original["messages"]
+    assert repository.recalled(branch) == repository.recalled(source)
+    client.post(f"{branch_url}/local-turn", json={"prompt": "Try another style", "response": "A new style"})
+    assert client.get(path).json() == original
+    assert client.get(branch_url).json()["messages"][-1]["content"] == "A new style"
+    assert client.delete(branch_url).json()["deleted"]
+    assert client.delete(path).json()["deleted"]
 
 
 @pytest.mark.asyncio

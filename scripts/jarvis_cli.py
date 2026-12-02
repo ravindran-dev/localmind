@@ -482,15 +482,31 @@ def names_nizho_target(prompt: str) -> bool:
     return bool(re.search(r"\b(?:on|for)\s+nizho\b", prompt, re.I))
 
 
-def dependency_evidence() -> tuple[Path, str]:
+def dependency_evidence(session_id: str | None = None) -> tuple[Path, str]:
     """Collect bounded project and host facts for the local dependency agent."""
     cwd = Path.cwd().resolve()
-    try:
-        root_result = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                                     capture_output=True, text=True, timeout=3)
-        root = Path(root_result.stdout.strip()).resolve() if root_result.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError):
-        root = None
+    root = None
+    if session_id:
+        session_path = urllib.parse.quote(session_id, safe="")
+        try:
+            selected = request(f"/api/jarvis/sessions/{session_path}", timeout=5)["session"]
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+        else:
+            if path := selected.get("repository_path"):
+                from backend.jarvis.repository import _repo_root
+
+                root = _repo_root(Path(path))
+                if root is None:
+                    raise RuntimeError("The repository selected in this conversation is unavailable. Reopen its current checkout path.")
+    if root is None:
+        try:
+            root_result = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+                                         capture_output=True, text=True, timeout=3)
+            root = Path(root_result.stdout.strip()).resolve() if root_result.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            pass
     if root is None:
         # Treat the user's current directory as the selected workspace. Falling
         # back to LocalMind's own checkout makes unrelated requests analyze the
@@ -509,14 +525,17 @@ def dependency_evidence() -> tuple[Path, str]:
     manifests = ("pyproject.toml", "requirements.txt", "requirements-dev.txt", "package.json",
                  "Cargo.toml", "go.mod", "setup.cfg", "meson.build", "Makefile")
     found = []
+    excerpts = []
     for name in manifests:
         path = root / name
-        if path.is_file():
+        if path.is_file() and not path.is_symlink():
             found.append(name)
             try:
-                chunks.append(f"\n--- {name} ---\n" + path.read_text(errors="replace")[:12_000])
+                with path.open(encoding="utf-8", errors="replace") as stream:
+                    excerpt = stream.read(1250)
+                excerpts.append(f"\n--- {name} ---\n{excerpt}")
             except OSError as exc:
-                chunks.append(f"\n--- {name} ---\nUnreadable: {exc}")
+                excerpts.append(f"\n--- {name} ---\nUnreadable: {exc}")
     lockfiles = [name for name in ("uv.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "Cargo.lock", "poetry.lock")
                  if (root / name).is_file()]
     chunks.append("Lockfiles present: " + (", ".join(lockfiles) if lockfiles else "none"))
@@ -526,23 +545,29 @@ def dependency_evidence() -> tuple[Path, str]:
     chunks.append("Available tool executables: " + ", ".join(
         f"{name}={shutil.which(name) or 'missing'}" for name in tools
     ))
-    if shutil.which("pacman"):
-        try:
-            installed = subprocess.run(["pacman", "-Qq"], capture_output=True, text=True, timeout=10, check=False)
-            if installed.returncode == 0:
-                chunks.append("Installed Arch packages (for candidate filtering):\n" + installed.stdout[:36_000])
-        except (OSError, subprocess.SubprocessError):
-            chunks.append("Installed Arch package list: unavailable")
     from backend.security.trust import trust_layer
-    safe, _ = trust_layer.redact_secrets("\n".join(chunks))
-    return root, safe[:52_000]
+
+    # Share the same 6,000-character caller-context envelope used by chat. A
+    # large manifest cannot push host metadata and all other manifests out.
+    remaining = max(0, 5800 - sum(len(line) + 1 for line in chunks))
+    per_manifest = remaining // max(1, len(excerpts))
+    safe, _ = trust_layer.redact_secrets("\n".join([*chunks, *(line[:per_manifest] for line in excerpts)]))
+    return root, safe[:6000]
 
 
-def install_dependencies_with_agent(request_text: str) -> int:
+def install_dependencies_with_agent(request_text: str, *, session_id: str | None = None) -> int:
     """Ask the local coding agent to find missing host dependencies, then plan with Archon."""
+    from backend.jarvis.package_actions import host_backend
+
+    host = host_backend()
+    if names_nizho_target(request_text) or host == "nizho":
+        raise RuntimeError("Nizho uses its bootc image for system build dependencies. To install a desktop app on Nizho, name its exact Flatpak ID.")
+    if host != "arch":
+        raise RuntimeError("The automatic system dependency workflow requires an Arch host.")
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RuntimeError("Dependency installation requires an interactive Archon plan and approval.")
-    workspace, evidence = dependency_evidence()
+    session_id = session_id or saved_session() or str(uuid.uuid4())
+    workspace, evidence = dependency_evidence(session_id)
     if "Manifest files found: none" in evidence:
         _panel("LOCALMIND / DEPENDENCY ANALYSIS", [
             f"Workspace analyzed: {workspace}",
@@ -551,15 +576,14 @@ def install_dependencies_with_agent(request_text: str) -> int:
             "Run @jarvis from the project directory, or name the exact dependency you need.",
         ])
         return 0
-    session_id = saved_session() or str(uuid.uuid4())
     progress = AgentProgress("Analyzing project manifests and installed system packages")
     progress.start()
     try:
         result = request("/api/jarvis/chat", {
             "prompt": (
                 "Act as LocalMind's Dependency Analysis Agent. Analyze the user's requested dependency task "
-                "using the supplied project manifests, host tool availability, OS identity, and installed "
-                "Arch package inventory. Infer the relevant scope from the request and evidence; do not assume "
+                "using the supplied project manifests, host tool availability, and OS identity. "
+                "Infer the relevant scope from the request and evidence; do not assume "
                 "every listed dependency is missing. Return only JSON with keys summary (string), packages "
                 "(array of exact Arch package names that are required and currently missing), and follow_up "
                 "(array of project-local setup commands or non-Arch dependencies, if any). Keep packages to "
@@ -570,7 +594,7 @@ def install_dependencies_with_agent(request_text: str) -> int:
                 "or descriptions in packages; every item must be one lowercase Arch package name. User request: "
                 + request_text[:4000]
             ),
-            "session_id": session_id, "mode": "plan", "context": evidence,
+            "session_id": session_id, "mode": "plan", "context": evidence, "workspace_path": str(workspace),
             "stream": False, "max_tokens": 900,
             "response_format": {
                 "type": "object",
@@ -636,6 +660,18 @@ def install_dependencies_with_agent(request_text: str) -> int:
     follow_up = suggestion.get("follow_up", [])
     if not isinstance(follow_up, list):
         follow_up = []
+    if packages:
+        from backend.security.executables import trusted_system_executable
+
+        try:
+            inventory = subprocess.run([trusted_system_executable("pacman"), "-Qq"], capture_output=True,
+                                       text=True, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("Could not verify installed packages with pacman.") from exc
+        if inventory.returncode != 0:
+            raise RuntimeError("pacman could not report installed packages.")
+        current = set(inventory.stdout.splitlines())
+        packages = [name for name in packages if name not in current]
     if not packages:
         _panel("LOCALMIND / DEPENDENCY ANALYSIS", [
             f"Workspace analyzed: {workspace}", summary,
@@ -646,30 +682,36 @@ def install_dependencies_with_agent(request_text: str) -> int:
     # Dependency analysis proposes the packages; the package manager agent owns
     # resolving them with Archon and requesting the one-time install approval.
     return install_with_archon(packages, analysis=summary, workspace=str(workspace),
-                               agent_id="package_manager")
+                               agent_id="package_manager", session_id=session_id)
 
 
 def install_with_archon(package: str | list[str], *, analysis: str = "", workspace: str = "",
-                        agent_id: str = "package_manager") -> int:
-    packages = [package] if isinstance(package, str) else package
-    packages = list(dict.fromkeys(item.strip() for item in packages if isinstance(item, str) and item.strip()))
-    if not packages or len(packages) > 20:
-        raise RuntimeError("Archon needs between one and twenty valid package names.")
-    if any(not re.fullmatch(r"[A-Za-z0-9@._+-]{1,128}", item) for item in packages):
-        raise RuntimeError("The agent proposed an invalid Arch package name; no command was run.")
+                        agent_id: str = "package_manager", session_id: str | None = None) -> int:
+    from backend.jarvis import package_actions
+
+    packages = package_actions.targets(package, package_actions.host_backend())
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RuntimeError("Archon package installation requires an interactive plan and approval.")
+
+    def native_install() -> int:
+        if analysis:
+            _panel("LOCALMIND / DEPENDENCY ANALYSIS", [f"Workspace analyzed: {workspace}", f"Agent analysis: {analysis}"])
+        print("Review the Archon plan below and use Archon’s confirmation prompt.", flush=True)
+        return package_actions.terminal_install(packages)
+
+    if not package_actions.available():
+        return native_install()
     label = ", ".join(packages)
     progress = AgentProgress(f"Resolving {label} with Archon")
     progress.start()
-    session_id = saved_session() or str(uuid.uuid4())
+    session_id = session_id or saved_session() or str(uuid.uuid4())
     try:
         try:
             invocation = request("/api/jarvis/tools/package.install/invoke", {
                 "session_id": session_id, "agent_id": agent_id,
                 "arguments": {"package": packages[0]} if len(packages) == 1 else {"packages": packages},
             }, timeout=200)
-            plan = invocation["permission_request"]
+            plan = invocation.get("permission_request")
         except urllib.error.HTTPError as exc:
             if exc.code != 404 or len(packages) != 1:
                 raise
@@ -679,6 +721,10 @@ def install_with_archon(package: str | list[str], *, analysis: str = "", workspa
             invocation = {"session_id": session_id}
     finally:
         progress.finish()
+    if invocation.get("status") == "terminal_required" or (plan and plan.get("approval_required") is False):
+        return native_install()
+    if not plan:
+        raise RuntimeError("Archon did not return a reviewable package plan.")
     session_id = invocation.get("session_id", session_id)
     set_session(session_id)
     command = shlex.join(plan.get("command", []))
@@ -1927,11 +1973,11 @@ def print_system(category: str, *, as_json: bool = False) -> int:
         "agent_id": "system_observer", "arguments": {"category": category},
     }, timeout=300 if category == "storage" else 20)
     result = invocation["result"]
-    if category in {"privacy", "pulse"}:
+    if category in {"privacy", "pulse", "agent_audit"}:
         from backend.jarvis.presentation import nizho_status_markdown
 
         print(json.dumps(result, indent=2, ensure_ascii=False) if as_json else nizho_status_markdown(result))
-        return 0 if result["available"] else 1
+        return 0 if result["available"] and result.get("status") != "invalid" else 1
     if category == "storage":
         from backend.jarvis.presentation import disk_usage_presentation
         presentation = disk_usage_presentation(result)
@@ -1945,6 +1991,35 @@ def print_system(category: str, *, as_json: bool = False) -> int:
         return 0
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
+
+
+def archon_report(args: list[str]) -> dict:
+    action = args[0].lower() if args else "status"
+    terms = args[1:]
+    if action == "status" and not terms:
+        return request("/api/jarvis/archon", timeout=12)
+    if action == "search" and terms:
+        query = urllib.parse.urlencode({"q": " ".join(terms)})
+        return request(f"/api/jarvis/archon/search?{query}", timeout=50)
+    if action == "plan" and terms:
+        return request("/api/jarvis/archon/plan", {"packages": terms}, timeout=200)
+    raise ValueError("Use @jarvis archon status, search QUERY, or plan PACKAGE.")
+
+
+def format_archon_report(report: dict) -> str:
+    if report.get("error"):
+        return report["error"]
+    lines = [report.get("output") or "Archon returned no matching entries."]
+    policy = {
+        "localmind-review": "Install approval: JARVIS review and PolicyKit.",
+        "archon-terminal": "Install approval: interactive Archon terminal.",
+        "unavailable": "JARVIS installs are unavailable for this host.",
+    }.get(report.get("localmind_install"))
+    if policy:
+        lines.extend(["", policy])
+    if report.get("truncated"):
+        lines.extend(["", "Output shortened. Use Archon directly to see the full result."])
+    return "\n".join(lines)
 
 
 def _panel(title: str, rows: list[str]) -> None:
@@ -2436,10 +2511,24 @@ def main() -> int:
         if requested_prompt(joined):
             chat(joined, context=git_context())
             return 0
-        if words[:2] in (["system", "privacy"], ["system", "pulse"]):
+        if len(words) >= 2 and words[0] == "system" and words[1] in {"privacy", "pulse", "audit"}:
             if words[2:] not in ([], ["--json"]):
-                raise ValueError("Use @jarvis system privacy|pulse [--json].")
-            return print_system(words[1], as_json=bool(words[2:]))
+                raise ValueError("Use @jarvis system privacy|pulse|audit [--json].")
+            category = "agent_audit" if words[1] == "audit" else words[1]
+            return print_system(category, as_json=bool(words[2:]))
+        if words[:1] == ["stats"]:
+            if words[1:] not in ([], ["--json"]):
+                raise ValueError("Use @jarvis stats [--json].")
+            from backend.jarvis.presentation import model_stats_markdown
+
+            stats = request("/api/jarvis/stats", timeout=5)
+            print(json.dumps(stats, indent=2) if words[1:] else model_stats_markdown(stats["models"]))
+            return 0
+        if words[:1] == ["archon"]:
+            as_json = words[-1:] == ["--json"]
+            report = archon_report(args[1:-1] if as_json else args[1:])
+            print(json.dumps(report, indent=2, ensure_ascii=False) if as_json else format_archon_report(report))
+            return int(report.get("available") is False)
         piped = read_stdin()
         if words[:2] == ["calculator", "redesign"]:
             redesign_desktop_calculator(" ".join(args[2:]))
@@ -2470,7 +2559,15 @@ def main() -> int:
         elif words[:1] == ["models"]:
             print(json.dumps(request("/api/models"), indent=2))
         elif words[:1] == ["history"]:
-            if len(words) == 3 and words[1] == "delete":
+            if words[1:2] == ["fork"]:
+                session = saved_session()
+                if not session:
+                    raise RuntimeError("Open a saved conversation in JARVIS before forking it.")
+                source = urllib.parse.quote(session, safe="")
+                fork = request(f"/api/jarvis/sessions/{source}/fork", {"title": " ".join(args[2:])})["session"]
+                set_session(fork["id"])
+                print(f"Forked conversation {fork['id']}")
+            elif len(words) == 3 and words[1] == "delete":
                 session_to_delete = str(uuid.UUID(args[2]))
                 print(json.dumps(request(f"/api/jarvis/sessions/{session_to_delete}", method="DELETE")))
             else:
@@ -2481,7 +2578,7 @@ def main() -> int:
                        "storage": "storage", "services": "services", "logs": "logs",
                        "processes": "processes", "process": "processes"}
             if category not in aliases:
-                raise RuntimeError("Use system health|inspect|drivers|network|storage|services|logs|processes|privacy|pulse")
+                raise RuntimeError("Use system health|inspect|drivers|network|storage|services|logs|processes|privacy|pulse|audit")
             if piped:
                 chat(f"Analyze the supplied {category} output.", "system", git_context() + "\n\nPiped input:\n" + piped)
             else:

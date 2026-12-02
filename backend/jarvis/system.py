@@ -314,6 +314,8 @@ def desktop() -> dict[str, Any]:
 
 def inspect(category: str) -> dict[str, Any]:
     key = category.lower().replace("-", "_")
+    if key == "agent_audit":
+        return nizho.inspect_agent_audit()
     if key in {"privacy", "pulse"}:
         return nizho.inspect(key, nizho_host=is_nizho_host())
     if key in {"desktop", "compositor", "window_manager"}:

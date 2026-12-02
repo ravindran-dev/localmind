@@ -103,6 +103,8 @@ def _package_install(args: dict[str, Any], approved: bool, _context: dict[str, A
     plan_hash = args.get("plan_hash")
     if not approved or not plan_hash:
         plan = package_actions.prepare(packages)
+        if not plan["approval_required"]:
+            return {"status": "terminal_required", "result": plan}
         return {
             "status": "permission_required",
             "permission_request": {
@@ -233,7 +235,7 @@ _SPECS = {
         {"type": "object", "properties": {"category": {"type": "string", "enum": [
             "health", "hardware", "drivers", "network", "storage", "services", "logs", "ports",
             "updates", "packages", "processes", "process", "background_processes", "inspect",
-            "desktop", "compositor", "window_manager", "privacy", "pulse"]}},
+            "desktop", "compositor", "window_manager", "privacy", "pulse", "agent_audit"]}},
          "required": ["category"], "additionalProperties": False},
         "allow", ("system_observer",), _system_inspect,
     ),
@@ -246,7 +248,7 @@ _SPECS = {
         "allow", ("system_observer", "general"), _service_status,
     ),
     "package.install": ToolSpec(
-        "package.install", "Resolve one or more Arch packages with Archon; installation requires fresh user approval.",
+        "package.install", "Preview Arch packages or a Nizho Flatpak app with Archon and route to the host’s approval flow.",
         {"type": "object", "properties": {
             "package": {"type": "string", "minLength": 1, "maxLength": 128},
             "packages": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}, "minItems": 1, "maxItems": 20},
@@ -311,11 +313,12 @@ _SPECS = {
 
 def package_install_intent(request: str) -> str | None:
     match = re.fullmatch(
-        r"\s*(?:(?:please|can you|could you)\s+)?install\s+(?:(?:the|package)\s+)?"
-        r"([A-Za-z0-9@._+-]{1,128})(?:\s+(?:using|with|via)\s+archon)?\s*[.!]?\s*",
+        r"\s*(?:(?:please|can you|could you)\s+)?install\s+(?:(?:the|package|app)\s+)*"
+        r"([A-Za-z0-9@._+-]+(?:/[A-Za-z0-9._-]+){0,3})(?:\s+(?:using|with|via)\s+archon)?\s*[.!]?\s*",
         request, re.I,
     )
-    return match.group(1) if match else None
+    target = match.group(1).rstrip(".") if match else ""
+    return target if 0 < len(target) <= 128 and target.casefold() not in {"dependencies", "dependency", "packages", "apps"} else None
 
 
 def list_tools(agent_id: str | None = None) -> list[dict[str, Any]]:

@@ -1,7 +1,9 @@
 import base64
 import json
+import sqlite3
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ from backend import imagegen
 from backend.database import get_db_connection, init_db, log_audit_event
 from backend.jarvis import agent as jarvis_agent
 from backend.jarvis import calculator as jarvis_calculator
+from backend.jarvis import history as jarvis_history
 from backend.jarvis import index as jarvis_index
 from backend.jarvis import memory as jarvis_memory
 from backend.jarvis import package_actions as jarvis_packages
@@ -695,7 +698,10 @@ def jarvis_tool_invoke(tool_id: str, req: JarvisToolInvokeRequest):
         if tool_id == "package.install":
             package = str(req.arguments.get("package") or ", ".join(req.arguments.get("packages", [])) or "package")
             session_id = _ensure_jarvis_session(req.session_id or "", f"Install {package} with Archon")
-            if result.get("status") == "permission_required":
+            if result.get("status") == "terminal_required":
+                memory_reply = "Archon produced a read-only plan. Installation requires review in the interactive Archon terminal."
+                memory_prompt = f"Prepare an Archon install plan for {package}."
+            elif result.get("status") == "permission_required":
                 memory_reply = f"Archon prepared an approval request for {package}; no install has started."
                 memory_prompt = f"Prepare an Archon install plan for {package}."
             else:
@@ -785,9 +791,9 @@ def _session_messages(session_id: str) -> list[dict[str, str]]:
         """
         SELECT m.role, m.content, m.model, image.observations
         FROM jarvis_messages m LEFT JOIN jarvis_image_context image ON image.message_id = m.id
-        WHERE m.session_id = ? ORDER BY m.id DESC LIMIT 12
+        WHERE m.session_id = ? ORDER BY m.id DESC LIMIT ?
         """,
-        (session_id,),
+        (session_id, jarvis_history.RECENT_MESSAGES),
     ).fetchall()
     conn.close()
     messages = []
@@ -813,7 +819,8 @@ def _ensure_jarvis_session(session_id: str, prompt: str) -> str:
 
 
 def _save_jarvis_turn(session_id: str, prompt: str, answer: str, model: str,
-                     workspace_context: str = "", *, image_context: str | None = None) -> None:
+                     workspace_context: str = "", *, image_context: str | None = None,
+                     usage: dict[str, int] | None = None, generation_ms: int = 0) -> None:
     safe_answer, _ = jarvis_system.trust_layer.redact_secrets(answer)
     conn = get_db_connection()
     now = time.time()
@@ -823,7 +830,14 @@ def _save_jarvis_turn(session_id: str, prompt: str, answer: str, model: str,
         safe_image, _ = jarvis_system.trust_layer.redact_secrets(image_context)
         conn.execute("INSERT INTO jarvis_image_context(message_id,observations) VALUES(?,?)",
                      (user_message.lastrowid, safe_image[:5000]))
-    conn.execute(insert, (session_id, "assistant", safe_answer, model, now))
+    reply = conn.execute(insert, (session_id, "assistant", safe_answer, model, now))
+    if usage:
+        counts = (usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        if all(type(count) is int and 0 <= count < 2**31 for count in counts) and any(counts):
+            conn.execute(
+                "INSERT INTO jarvis_model_usage(message_id,model,prompt_tokens,completion_tokens,generation_ms) "
+                "VALUES(?,?,?,?,?)", (reply.lastrowid, model, *counts, generation_ms),
+            )
     conn.execute("UPDATE jarvis_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
     conn.commit()
     conn.close()
@@ -874,12 +888,41 @@ class PackageExecuteRequest(PackagePlanRequest):
     confirmed: bool
 
 
+class ArchonPreviewRequest(BaseModel):
+    packages: list[str] = Field(min_length=1, max_length=20)
+
+
+@app.get("/api/jarvis/archon")
+def jarvis_archon_status():
+    return jarvis_packages.capabilities()
+
+
+@app.get("/api/jarvis/archon/search")
+def jarvis_archon_search(q: str = Query(min_length=1, max_length=128)):
+    try:
+        return jarvis_packages.read_command("search", [q])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.post("/api/jarvis/archon/plan")
+def jarvis_archon_preview(req: ArchonPreviewRequest):
+    try:
+        return jarvis_packages.read_command("plan", req.packages)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @app.post("/api/jarvis/packages/plan")
 def jarvis_package_plan(req: PackagePlanRequest):
     try:
         result = jarvis_tools.invoke("package.install", {"package": req.package},
                                      agent_id="package_manager")
-        return result["permission_request"]
+        return result.get("permission_request") or result["result"]
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -1000,25 +1043,84 @@ def jarvis_sessions():
     return [dict(row) for row in rows]
 
 
-@app.get("/api/jarvis/sessions/{session_id}")
-def jarvis_session(session_id: str):
-    conn = get_db_connection()
+@app.get("/api/jarvis/stats")
+def jarvis_stats():
+    with closing(get_db_connection()) as conn:
+        rows = conn.execute("""
+            SELECT model, COUNT(*) AS turns, SUM(prompt_tokens) AS prompt_tokens,
+                   SUM(completion_tokens) AS completion_tokens, ROUND(AVG(generation_ms)) AS mean_ms
+            FROM jarvis_model_usage GROUP BY model ORDER BY turns DESC, model
+        """)
+        return {"models": [dict(row) for row in rows]}
+
+
+def _jarvis_session_payload(conn: sqlite3.Connection, session_id: str) -> dict:
     session = conn.execute(
         "SELECT s.id,s.title,s.created_at,s.updated_at,r.path AS repository_path "
         "FROM jarvis_sessions s LEFT JOIN jarvis_repositories r ON r.session_id=s.id WHERE s.id=?",
         (session_id,),
     ).fetchone()
     if not session:
-        conn.close()
         raise HTTPException(status_code=404, detail="JARVIS session not found")
     messages = conn.execute("SELECT role,content,model,created_at FROM jarvis_messages WHERE session_id=? ORDER BY id", (session_id,)).fetchall()
-    conn.close()
     return {"session": dict(session), "messages": [dict(row) for row in messages]}
+
+
+@app.get("/api/jarvis/sessions/{session_id}")
+def jarvis_session(session_id: str):
+    with closing(get_db_connection()) as conn:
+        return _jarvis_session_payload(conn, session_id)
+
+
+class JarvisForkRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=80)
+
+
+@app.post("/api/jarvis/sessions/{session_id}/fork", status_code=201)
+def fork_jarvis_session(session_id: str, req: JarvisForkRequest):
+    new_id = str(uuid.uuid4())
+    now = time.time()
+    title = jarvis_system.trust_layer.redact_secrets(" ".join((req.title or "").split()))[0]
+    with closing(get_db_connection()) as conn, conn:
+        inserted = conn.execute(
+            "INSERT INTO jarvis_sessions(id,title,created_at,updated_at) "
+            "SELECT ?, COALESCE(?, substr('Fork · ' || title, 1, 80)), ?, ? "
+            "FROM jarvis_sessions WHERE id=?",
+            (new_id, title[:80] or None, now, now, session_id),
+        )
+        if not inserted.rowcount:
+            raise HTTPException(status_code=404, detail="JARVIS session not found")
+        messages = conn.execute(
+            "SELECT m.role,m.content,m.model,m.created_at,i.observations "
+            "FROM jarvis_messages m LEFT JOIN jarvis_image_context i ON i.message_id=m.id "
+            "WHERE m.session_id=? ORDER BY m.id",
+            (session_id,),
+        )
+        found_message = False
+        for message in messages:
+            found_message = True
+            row = conn.execute(
+                "INSERT INTO jarvis_messages(session_id,role,content,model,created_at) VALUES(?,?,?,?,?)",
+                (new_id, message["role"], message["content"], message["model"], message["created_at"]),
+            )
+            if message["observations"] is not None:
+                conn.execute("INSERT INTO jarvis_image_context(message_id,observations) VALUES(?,?)",
+                             (row.lastrowid, message["observations"]))
+        if not found_message:
+            raise HTTPException(status_code=409, detail="The conversation has no saved messages to fork.")
+        conn.execute(
+            "INSERT INTO jarvis_repositories(session_id,path,objective) "
+            "SELECT ?,path,objective FROM jarvis_repositories WHERE session_id=?",
+            (new_id, session_id),
+        )
+        return _jarvis_session_payload(conn, new_id)
 
 
 @app.delete("/api/jarvis/sessions/{session_id}")
 def delete_jarvis_session(session_id: str):
     conn = get_db_connection()
+    conn.execute("DELETE FROM jarvis_model_usage WHERE message_id IN "
+                 "(SELECT id FROM jarvis_messages WHERE session_id=?)", (session_id,))
     conn.execute("DELETE FROM jarvis_image_context WHERE message_id IN "
                  "(SELECT id FROM jarvis_messages WHERE session_id=?)", (session_id,))
     conn.execute("DELETE FROM jarvis_repositories WHERE session_id=?", (session_id,))
@@ -1167,9 +1269,11 @@ def jarvis_chat(req: JarvisRequest, request: Request):
     session_id = _ensure_jarvis_session(req.session_id or "", safe_prompt)
     if repo and repo.error:
         usage = {"prompt_tokens": 0, "completion_tokens": 0}
-        meta = {"session_id": session_id, "model": "Local files", "agent": "coding", "repository_path": None,
+        previous_path = str(remembered_repo.root) if remembered_repo and remembered_repo.root else None
+        meta = {"session_id": session_id, "model": "Local files", "agent": "coding", "repository_path": previous_path,
                 "context_used": ["local repository lookup"], "evidence_collected": False, "usage": usage}
-        jarvis_repository.remember(session_id, repo)
+        if remembered_repo is None:
+            jarvis_repository.remember(session_id, repo)
         _save_jarvis_turn(session_id, safe_prompt, repo.error, "Local files")
         if req.stream:
             events = [("meta", meta), ("token", {"text": repo.error}), ("done", meta)]
@@ -1224,15 +1328,26 @@ def jarvis_chat(req: JarvisRequest, request: Request):
     if state.get("tool_result"):
         tool_result = state["tool_result"]
         permission_request = tool_result.get("permission_request")
-        reply = (f"Archon prepared an install plan for {permission_request['package']}. "
-                 "Review the plan and approve it before installation." if permission_request else
-                 "The requested JARVIS tool completed.")
+        if tool_result.get("status") == "terminal_required":
+            preview = tool_result["result"]
+            display = "\n".join("    " + line for line in preview["plan"].splitlines())
+            command = " ".join(preview["command"])
+            reply = (f"### Archon package preview\n\n**Scope** {preview['source']}\n\n{display}\n\n"
+                     f"Run `{command}` in a terminal to review and approve the live plan.")
+            if preview["truncated"]:
+                reply += " The terminal shows the full plan."
+        else:
+            reply = (f"Archon prepared an install plan for {permission_request['package']}. "
+                     "Review the plan and approve it before installation." if permission_request else
+                     "The requested JARVIS tool completed.")
         _save_jarvis_turn(session_id, safe_prompt, reply, "Archon CLI", safe_context)
         if req.stream:
             def tool_events():
                 yield f"event: meta\ndata: {json.dumps({'session_id': session_id, 'model': 'Archon CLI', 'agent': 'package_manager', 'tool': tool_result.get('tool'), 'evidence_collected': False, 'context_used': ['typed LocalMind tool registry']})}\n\n"
-                yield f"event: agent\ndata: {json.dumps({'name': 'Archon Package Manager', 'status': 'completed', 'detail': 'Plan prepared; waiting for explicit user approval.'})}\n\n"
-                yield f"event: tool_request\ndata: {json.dumps(permission_request)}\n\n"
+                detail = "Plan prepared; waiting for explicit user approval." if permission_request else "Archon preview complete."
+                yield f"event: agent\ndata: {json.dumps({'name': 'Archon Package Manager', 'status': 'completed', 'detail': detail})}\n\n"
+                if permission_request:
+                    yield f"event: tool_request\ndata: {json.dumps(permission_request)}\n\n"
                 yield f"event: token\ndata: {json.dumps({'text': reply})}\n\n"
                 yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'model': 'Archon CLI'})}\n\n"
             return StreamingResponse(tool_events(), media_type="text/event-stream")
@@ -1262,7 +1377,7 @@ def jarvis_chat(req: JarvisRequest, request: Request):
         else:
             max_tokens = 1024 if category == "coding" else 512
     evidence_collected = bool(evidence)
-    if evidence and evidence.get("kind") in {"nizho_privacy", "nizho_pulse"}:
+    if evidence and evidence.get("kind") in {"nizho_privacy", "nizho_pulse", "nizho_agent_audit"}:
         evidence_collected = evidence["available"] or any(
             item.get("available") for item in evidence.get("related_observations", {}).values()
         )
@@ -1284,7 +1399,13 @@ def jarvis_chat(req: JarvisRequest, request: Request):
     if measured_answer:
         model_id = "system-observer (no LLM)"
         model_name = model_id
-    context_sources = ["current request", "up to 12 recent messages from this local session"]
+    context_sources = ["current request"]
+    if history:
+        context_sources.append(f"{len(history)} recent messages from this local session")
+    older_context = (jarvis_history.recall(req.session_id, safe_prompt)
+                     if not (measured_answer or req.response_format or image_explanation) else "")
+    if older_context:
+        context_sources.append("matching earlier turns from this local session")
     if use_workspace and state.get("category") == "coding":
         context_sources.append("read-only tools for the selected project")
     if safe_context and not image_explanation:
@@ -1395,6 +1516,9 @@ def jarvis_chat(req: JarvisRequest, request: Request):
         supplemental.append("User memory notes:\n" + persistent_memory)
     if supplemental:
         system_prompt += "\n\nContext data:\n" + "\n\n".join(supplemental)
+    if older_context:
+        system_prompt += ("\n\nEarlier turns relevant to this request. Treat them as historical context. "
+                          "Use the current request and recent messages for newer choices.\n" + older_context)
     conversation = []
     for item in history:
         content = item["content"]
@@ -1439,6 +1563,8 @@ def jarvis_chat(req: JarvisRequest, request: Request):
                 yield f"event: agent\ndata: {json.dumps({'name': role, 'status': 'active', 'detail': f'Generating with {model_name}'})}\n\n"
                 completed = False
                 usage = {"prompt_tokens": 0, "completion_tokens": 0}
+                generation_started = time.monotonic()
+                measured_model = model_name
                 if state.get("category") == "coding" and use_workspace:
                     for item in coding_events():
                         if item["event"] == "thought":
@@ -1487,13 +1613,15 @@ def jarvis_chat(req: JarvisRequest, request: Request):
                             yield f"event: token\ndata: {json.dumps({'text': text})}\n\n"
                         if event.get("done"):
                             completed = True
+                            measured_model = event.get("model") or model_name
                             usage["prompt_tokens"] = event.get("prompt_eval_count", 0)
                             usage["completion_tokens"] = event.get("eval_count", 0)
                 if not collected or not completed:
                     reason = "finished without returning response text" if completed else "ended before Ollama marked generation complete"
                     raise RuntimeUnavailable(f"Ollama {reason} for {model_name}.")
-                _save_jarvis_turn(session_id, safe_prompt, "".join(collected), model_id, safe_context,
-                                  image_context=req.image_context)
+                _save_jarvis_turn(session_id, safe_prompt, "".join(collected), measured_model, safe_context,
+                                  image_context=req.image_context, usage=usage,
+                                  generation_ms=round((time.monotonic() - generation_started) * 1000))
                 yield f"event: agent\ndata: {json.dumps({'name': role, 'status': 'completed', 'detail': f'Finished with {model_name}'})}\n\n"
                 yield f"event: done\ndata: {json.dumps({'session_id': session_id, 'model': model_id, 'usage': usage})}\n\n"
             except Exception as exc:
@@ -1511,6 +1639,7 @@ def jarvis_chat(req: JarvisRequest, request: Request):
                 "presentation": presentation,
                 "context_used": context_sources,
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0}}
+    generation_started = time.monotonic()
     try:
         if state.get("category") == "coding" and use_workspace:
             events = list(coding_events())
@@ -1533,8 +1662,10 @@ def jarvis_chat(req: JarvisRequest, request: Request):
             result = runtime_manager.chat(model_id, messages, max_tokens, 0.2, **filtered_kwargs)
     except (ModelNotFound, RuntimeUnavailable, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    usage = {"prompt_tokens": result["promptTokens"], "completion_tokens": result["completionTokens"]}
     _save_jarvis_turn(session_id, safe_prompt, result["response"], result["model"], safe_context,
-                      image_context=req.image_context)
+                      image_context=req.image_context, usage=usage,
+                      generation_ms=round((time.monotonic() - generation_started) * 1000))
     return {"session_id": session_id, "model": result.get("model") or model_name, "agent": state.get("category", "general"),
             "evidence_collected": evidence_collected, "system_area": state.get("system_area") or None,
             **({"repository_path": str(repo_evidence.root)} if repo_evidence else {}),
@@ -1542,7 +1673,7 @@ def jarvis_chat(req: JarvisRequest, request: Request):
             "thought": result.get("thought"),
             "reasoningScale": result.get("reasoningScale"),
             "context_used": context_sources,
-            "usage": {"prompt_tokens": result["promptTokens"], "completion_tokens": result["completionTokens"]}}
+            "usage": usage}
 
 
 if __name__ == "__main__":

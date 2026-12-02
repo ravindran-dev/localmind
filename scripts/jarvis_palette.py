@@ -19,6 +19,7 @@ MODES = ("ask", "plan", "build", "review")
 EFFORT_LEVELS = ("auto", "off", "low", "medium", "high")
 GROUPS = {
     "mode": "Modes",
+    "archon": "Archon packages",
     "model": "Local chat models",
     "effort": "Reasoning effort",
     "history": "Saved conversations",
@@ -45,6 +46,7 @@ COMMANDS = (
     PaletteItem("/images", "Manage image attachments", "group"),
     PaletteItem("/resume", "Reopen a saved conversation by title or ID", "group"),
     PaletteItem("/agents", "Show agents and workflows"),
+    PaletteItem("/archon", "Check Archon, search packages, or preview installs", "group", keywords="flatpak pacman"),
     PaletteItem("/build", "Create a project or draft a patch", "insert"),
     PaletteItem("/calculator", "Preview or redesign the calculator", "group"),
     PaletteItem("/command", "Propose an administrator command for review", "insert"),
@@ -54,11 +56,12 @@ COMMANDS = (
     PaletteItem("/draw", "Generate a local image from a description", "insert"),
     PaletteItem("/effort", "Choose reasoning effort", "group"),
     PaletteItem("/exit", "Close JARVIS", keywords="quit"),
+    PaletteItem("/fork", "Continue in a copy of this conversation", keywords="branch duplicate"),
     PaletteItem("/install", "Review a package install plan", "insert"),
     PaletteItem("/listen", "Start or stop microphone dictation"),
     PaletteItem("/memory", "Show your saved notes"),
     PaletteItem("/mouse", "Toggle transcript mouse selection"),
-    PaletteItem("/nizho", "Check Nizho privacy or Pulse health", "group"),
+    PaletteItem("/nizho", "Check Nizho privacy, Pulse health, or agent audit", "group"),
     PaletteItem("/open", "Preview a local Qt project by path", "insert"),
     PaletteItem("/plan", "Draft a plan for a task", "insert"),
     PaletteItem("/remember", "Save a local note", "insert"),
@@ -72,6 +75,7 @@ COMMANDS = (
     PaletteItem("/skills", "List installed skills"),
     PaletteItem("/speak", "Read the latest reply aloud"),
     PaletteItem("/status", "Show local runtime status"),
+    PaletteItem("/stats", "Compare saved model token usage and latency", keywords="performance metrics telemetry"),
     PaletteItem("/test", "Choose a test runner for review", "group"),
     PaletteItem("/tools", "Show the tool catalog"),
     PaletteItem("/usage", "Show measured token counts"),
@@ -80,6 +84,11 @@ COMMANDS = (
 _COMMAND_NAMES = {item.command[1:] for item in COMMANDS}
 
 OPTIONS = {
+    "archon": (
+        PaletteItem("/archon status", "Check the package backend and approval method"),
+        PaletteItem("/archon search", "Enter a package or app to search for", "insert"),
+        PaletteItem("/archon plan", "Enter exact packages to preview", "insert"),
+    ),
     "mode": tuple(PaletteItem(f"/mode {mode}", f"Switch to {mode.title()} mode") for mode in MODES),
     "model": (PaletteItem("/model auto", "Choose the model per request", label="Automatic"),),
     "effort": tuple(PaletteItem(f"/effort {level}", f"Set reasoning effort to {level}") for level in EFFORT_LEVELS),
@@ -98,6 +107,7 @@ OPTIONS = {
     "nizho": (
         PaletteItem("/nizho privacy", "Read live Nizho privacy settings", keywords="DNS firewall"),
         PaletteItem("/nizho pulse", "Read live Nizho Pulse health"),
+        PaletteItem("/nizho audit", "Verify the Nizho agent audit chain", keywords="hash log integrity"),
     ),
     "copy": (
         PaletteItem("/copy", "Copy the latest reply", label="Latest reply"),
@@ -141,8 +151,8 @@ def query(text: str) -> tuple[str, str] | None:
         return None
     if group == "skill" and " " in argument:
         return None
-    if group in {"runtime", "calculator"} and argument.casefold().startswith(
-        ("context ", "gpu ", "redesign "),
+    if group in {"runtime", "calculator", "archon"} and argument.casefold().startswith(
+        ("context ", "gpu ", "redesign ", "search ", "plan "),
     ):
         return None
     return ("history" if group == "resume" else group), argument
