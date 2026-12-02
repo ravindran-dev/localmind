@@ -1,8 +1,8 @@
 Name:           nizho-agent
 Version:        0.1.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Nizho on-device agent and audit verifier
-License:        GPL-3.0-only
+License:        LicenseRef-NizhoAgent
 %global debug_package %{nil}
 
 %description

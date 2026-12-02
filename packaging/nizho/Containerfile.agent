@@ -7,10 +7,9 @@ WORKDIR /source/nizho-agent
 COPY nizho-agent/ ./
 COPY nizho/nizho-pulse/ /source/nizho/nizho-pulse/
 COPY nizho/nizho-shell/nizho-shell-common/ /source/nizho/nizho-shell/nizho-shell-common/
+RUN cargo build --locked --release && target/release/nizho-agent --version
 COPY nizho-agent.spec /package/nizho-agent.spec
-RUN cargo build --locked --release \
-    && target/release/nizho-agent --version \
-    && rpmbuild -bb --define '_topdir /rpmbuild' /package/nizho-agent.spec \
+RUN rpmbuild -bb --define '_topdir /rpmbuild' /package/nizho-agent.spec \
     && mkdir /out && cp /rpmbuild/RPMS/*/nizho-agent-*.rpm /out/
 
 FROM scratch AS rpm
