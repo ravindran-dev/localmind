@@ -12,6 +12,8 @@ from urllib.parse import urlencode, urlparse
 
 import httpx
 
+from backend.jarvis.image_prompt import requested_prompt as requested_prompt
+
 COMFY_URL = os.environ.get("LOCALMIND_COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
 CHECKPOINT = os.environ.get("LOCALMIND_IMAGE_CHECKPOINT")
 DIFFUSION = "z-image-turbo-Q4_K_M.gguf"
@@ -20,25 +22,11 @@ VAE = "ae.safetensors"
 MODEL_NAME = CHECKPOINT or "Z-Image-Turbo (Q4_K_M)"
 DEFAULT_SIZE = 512 if CHECKPOINT else 768
 DEFAULT_STEPS = 4 if CHECKPOINT else 8
-_IMAGE_REQUEST = re.compile(
-    r"^(?:(?:bro|please|can you|could you|would you)\s+)*"
-    r"(?:generate|create|make|draw|render)\s+(?:(?:me|us)\s+)?(?:(?:an?|one|the)\s+)?"
-    r"(?:(?:architecture|technical|system|detailed|simple|photorealistic)\s+){0,2}"
-    r"(?:image|picture|illustration|infographic|poster|diagram)\b(?!\s*[- ](?:generation|generator|app|script|code|pipeline)\b)",
-    re.I,
-)
 _REPO_SUBJECT = re.compile(
     r"\b(?:this|that|the|our|my|current)\s+(?:project|repo(?:sitory)?|codebase|workspace)\b", re.I,
 )
 CLIENT_ID = str(uuid.uuid4())
 _released_jobs: set[str] = set()
-
-
-def requested_prompt(text: str) -> str | None:
-    text = text.strip()
-    if text.casefold().startswith("/draw "):
-        return text[6:].strip() or None
-    return text if _IMAGE_REQUEST.match(text) else None
 
 
 def wants_repository(prompt: str) -> bool:

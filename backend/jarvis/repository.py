@@ -12,6 +12,7 @@ from typing import Any
 
 from backend.database import get_db_connection
 from backend.jarvis import tools
+from backend.jarvis.paths import PATH_PATTERN, standalone_path
 from backend.runtime.manager import ModelNotFound, RuntimeUnavailable
 
 _REPO = r"(?:repo(?:sitory)?|codebase|project)"
@@ -26,7 +27,6 @@ _STOP = {"a", "an", "the", "my", "our", "this", "that", "local", "current", "exi
          "inspect", "review", "analyze", "analyse", "check", "use", "read", "explain",
          "git", "readme", "readme.md", "file", "files", "code", "structure", "layout",
          "root", "tree", "overview", "architecture", "source", "dependencies"}
-_PATH = re.compile(r"""(?<![\w:/])(?:(?P<q>[`"'])(?P<quoted>(?:~/|\./|/)[^\r\n]+?)(?P=q)|(?P<plain>(?:~/|\./|/)[^\s`"'<>|()\[\]{}]+))""")
 _SCOPE_ONLY = re.compile(
     r"^\s*(?:(?:bro|please)\s+|,\s*)*(?:use|look in|(?:it(?:'s| is)|the repo is)\s+in)\b", re.I,
 )
@@ -87,17 +87,6 @@ def _repo_root(path: Path, *, parent: Path | None = None) -> Path | None:
     return None
 
 
-def standalone_path(prompt: str) -> str | None:
-    """Recognize a path-only message while reserving bare /names for commands."""
-    match = _PATH.fullmatch(prompt.strip())
-    if not match:
-        return None
-    path = match["quoted"] or match["plain"]
-    if match["quoted"] or path.startswith(("~/", "./")) or "/" in path.rstrip("/")[1:]:
-        return path
-    return None
-
-
 def _scope_only(prompt: str) -> bool:
     return bool(standalone_path(prompt) or _SCOPE_ONLY.match(prompt))
 
@@ -114,7 +103,7 @@ def _subject(prompt: str) -> str | None:
 def _paths(prompt: str) -> dict[str, re.Match[str]]:
     clean = re.sub(r"```[^\n]*\n[\s\S]*?(?:```|$)", "", prompt)
     paths = {}
-    for match in _PATH.finditer(clean):
+    for match in PATH_PATTERN.finditer(clean):
         path = match["quoted"] or match["plain"].rstrip(".,;:!?/")
         if path:
             paths[path] = match

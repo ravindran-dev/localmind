@@ -59,6 +59,8 @@ The launcher starts LocalMind on demand at `http://127.0.0.1:8420`. Ollama runs 
 
 ### Terminal shortcuts
 
+The full-screen `@jarvis` interface uses your active Dmon theme and motion preference. It defaults to Dmon Void when no Dmon theme is available. Reopen `@jarvis` after changing the desktop theme.
+
 | Shortcut | Action |
 | --- | --- |
 | **Enter** / **Shift+Enter** | Send / insert a newline. **Ctrl+J** also inserts a newline in legacy terminals. |

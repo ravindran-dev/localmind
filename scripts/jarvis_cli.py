@@ -2384,7 +2384,7 @@ def _interactive_session() -> None:
             print(_paint(f"JARVIS error: {display_error(exc)}", "red"), file=sys.stderr)
 
 
-def interactive(*, fresh: bool = False, voice: bool = False) -> None:
+def interactive(*, fresh: bool = False, voice: bool = False, start_backend: bool = False) -> None:
     """Run the responsive full-screen JARVIS TUI for interactive terminals."""
     if not (sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"):
         if voice:
@@ -2392,7 +2392,9 @@ def interactive(*, fresh: bool = False, voice: bool = False) -> None:
         _interactive_session()
         return
     from jarvis_tui import JarvisTUI
-    JarvisTUI(sys.modules[__name__], fresh=fresh, voice=voice).run()
+    JarvisTUI(sys.modules[__name__], fresh=fresh, voice=voice).run(
+        prepare=ensure_backend if start_backend else None,
+    )
 
 
 def create_input_editor(toolbar_text: str | None = None) -> tuple[PromptSession, KeyBindings]:
@@ -2514,6 +2516,10 @@ def main() -> int:
             stop_backend()
             return 0
         validate_api_endpoint()
+        if (not args and not ns.no_start and sys.stdin.isatty() and sys.stdout.isatty()
+                and os.environ.get("TERM") != "dumb"):
+            interactive(fresh=ns.new, voice=ns.voice, start_backend=True)
+            return 0
         if not ns.no_start and args[:1] != ["watch"]:
             ensure_backend()
         elif ns.no_start and args[:1] != ["watch"] and request("/api/health", timeout=2).get("status") != "healthy":

@@ -20,17 +20,16 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlsplit
 
-import httpx
 from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.cursor_shapes import CursorShape, SimpleCursorShapeConfig
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.formatted_text import FormattedText, fragment_list_to_text
+from prompt_toolkit.formatted_text import FormattedText, fragment_list_to_text, split_lines
 from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
@@ -43,20 +42,25 @@ from prompt_toolkit.layout import (
     WindowAlign,
 )
 from prompt_toolkit.layout.containers import ConditionalContainer
-from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent, UIControl
 from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor, TabsProcessor
 from prompt_toolkit.layout.utils import explode_text_fragments
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 
-from backend import imagegen
+from backend.dmon_theme import read_appearance
 from backend.jarvis import calculator as local_calculator
-from backend.jarvis.repository import standalone_path
-from backend.runtime.manager import RuntimeOptions
+from backend.jarvis.image_prompt import requested_prompt
+from backend.jarvis.paths import standalone_path
 from scripts import jarvis_palette, jarvis_voice, jarvis_workflows
 from scripts.jarvis_palette import EFFORT_LEVELS, MODES, PaletteItem
+
+if TYPE_CHECKING:
+    import httpx
+
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -294,10 +298,24 @@ def rounded_panel(body, style: str, *, title=None, width=None):
     ], width=width, style=f"class:{style}")
 
 
-class TranscriptControl(FormattedTextControl):
+class TranscriptControl(UIControl):
     def __init__(self, render, cursor, handle_mouse) -> None:
-        super().__init__(render, focusable=False, show_cursor=False, get_cursor_position=cursor)
+        self.render = render
+        self.cursor = cursor
         self.handle_mouse = handle_mouse
+        self.reset()
+
+    def reset(self) -> None:
+        self.fragments = None
+        self.lines = []
+
+    def create_content(self, width: int, height: int) -> UIContent:
+        fragments = self.render()
+        if fragments is not self.fragments:
+            self.fragments = fragments
+            self.lines = list(split_lines(fragments))
+        return UIContent(get_line=self.lines.__getitem__, line_count=len(self.lines),
+                         cursor_position=self.cursor(), show_cursor=False)
 
     def mouse_handler(self, mouse_event: MouseEvent):
         return self.handle_mouse(mouse_event)
@@ -321,9 +339,7 @@ class JarvisTUI:
         self.history_ids: list[str] = []
         self.workspace = str(Path.cwd())
         self.repository_path: str | None = None
-        context = cli.git_context().splitlines()
-        self.branch = next((x.partition(": ")[2] for x in context if x.startswith("Git branch:")),
-                           "not a Git repository")
+        self.branch = "not a Git repository"
         self.model = "local Ollama"
         self.model_override: str | None = None
         self.chat_models: list[dict[str, Any]] = []
@@ -371,6 +387,8 @@ class JarvisTUI:
         self.agents: list[dict[str, Any]] = []
         self.tools: list[dict[str, Any]] = []
         self._render_cache: dict[tuple[int, str, int], list[tuple[str, str]]] = {}
+        self._transcript_key: tuple | None = None
+        self._transcript_frame = FormattedText()
         self._palette_group: str | None = None
         self._palette_items: list[PaletteItem] = []
         self._palette_catalogs: dict[str, list[PaletteItem]] = {}
@@ -656,70 +674,78 @@ class JarvisTUI:
             event.app.exit()
 
         output = JarvisTerminalOutput.from_pty(sys.stdout, term=os.environ.get("TERM")) if sys.stdout.isatty() else None
+        colors, reduced_motion = read_appearance()
+        cursor = CursorShape.BEAM if reduced_motion else CursorShape.BLINKING_BEAM
+        depth = ColorDepth.from_env()
+        if depth is None and (os.environ.get("COLORTERM", "").lower() in {"truecolor", "24bit"}
+                              or os.environ.get("TERM") == "xterm-kitty"):
+            depth = ColorDepth.TRUE_COLOR
         self.app: Application[None] = Application(
             output=output,
+            color_depth=depth,
             layout=Layout(root, focused_element=self.input), key_bindings=keys,
             style=Style.from_dict({
-                "": "bg:#080c14 #d7dce5",
-                "app": "bg:#080c14 #d7dce5",
-                "home.logo": "#e9ebff bold",
-                "home.logo.block": "#a78bfa bold",
-                "home.mark": "#9eafff bold",
-                "composer.attachment": "bg:#161d29 #b8c5ff",
-                "message.meta": "#8693aa",
-                "message.selection": "bg:#445980 #ffffff",
-                "home.sub": "bg:#080c14 #8b93a4",
-                "home.detail": "bg:#080c14 #b8c0ce",
-                "composer": "bg:#161d29 #d7dce5",
-                "composer.border": "bg:#080c14 #4e5b70",
-                "composer.input": "bg:#161d29 #f0f2f5",
-                "cursor": "bg:#f4c97b #10131a bold",
-                "composer.hint": "bg:#161d29 #9da8ba",
-                "placeholder": "#777f90 italic",
-                "picker": "bg:#1a2230 #d7dce5",
-                "picker.border": "bg:#080c14 #52637e",
-                "picker.title": "bg:#080c14 #b8c5df",
-                "picker.label": "bg:#1a2230 #f0f3fb",
-                "picker.detail": "bg:#1a2230 #abb8cb",
-                "picker.selected": "bg:#334767 #ffffff",
-                "picker.hint": "bg:#1a2230 #a8b6cc",
-                "transcript": "bg:#080c14 #d7dce5",
-                "tabs": "bg:#17191f #d7dce5",
-                "sidebar": "bg:#17191f #b7bdc9",
-                "sidebar.divider": "bg:#080c14 #303541",
-                "sidebar.heading": "bg:#17191f #8be9fd bold",
-                "sidebar.label": "bg:#17191f #858d9c",
-                "sidebar.value": "bg:#17191f #d7dce5",
-                "sidebar.muted": "bg:#17191f #858d9c",
-                "message.user": "bg:#080c14 #8be9fd bold",
-                "message.assistant": "bg:#080c14 #a78bfa bold",
-                "message.error": "bg:#080c14 #ff6b7a",
-                "message.tool": "bg:#080c14 #f4c97b italic",
-                "message.heading": "bg:#080c14 #f0f2f5 bold",
-                "message.heading.1": "bg:#080c14 #8be9fd bold",
-                "message.heading.2": "bg:#080c14 #f4c97b bold",
-                "message.table": "bg:#080c14 #c8ced9",
-                "message.table.header": "bg:#171d29 #8be9fd bold",
-                "message.table.border": "bg:#080c14 #596579",
-                "message.code": "bg:#151923 #e0e6f0",
-                "message.code.label": "bg:#080c14 #d7ba85",
-                "message.code.border": "bg:#151923 #49566b",
-                "message.code.comment": "#94a4bc",
-                "message.code.added": "#8ed2ad",
-                "message.code.removed": "#ff9caa",
-                "message.quote": "bg:#080c14 #9aa6bd italic",
-                "message.rule": "bg:#080c14 #596579",
-                "message.inline_code": "bg:#222936 #8be9fd",
-                "message.link": "bg:#080c14 #8be9fd underline",
+                "": f"bg:{colors['bg0']} {colors['fg']}",
+                "app": f"bg:{colors['bg0']} {colors['fg']}",
+                "home.logo": f"{colors['accent']} bold",
+                "home.logo.block": f"{colors['accent']} bold",
+                "home.mark": f"{colors['accent']} bold",
+                "composer.attachment": f"bg:{colors['surface']} {colors['info']}",
+                "message.meta": colors["fg2"],
+                "message.selection": f"bg:{colors['elevated']} {colors['fg']}",
+                "home.sub": f"bg:{colors['bg0']} {colors['fg2']}",
+                "home.detail": f"bg:{colors['bg0']} {colors['fg2']}",
+                "composer": f"bg:{colors['surface']} {colors['fg']}",
+                "composer.border": f"bg:{colors['bg0']} {colors['faint']}",
+                "composer.input": f"bg:{colors['surface']} {colors['fg']}",
+                "cursor": f"bg:{colors['accent']} {colors['on_accent']} bold",
+                "composer.hint": f"bg:{colors['surface']} {colors['fg2']}",
+                "placeholder": f"{colors['fg2']} italic",
+                "picker": f"bg:{colors['surface']} {colors['fg']}",
+                "picker.border": f"bg:{colors['bg0']} {colors['faint']}",
+                "picker.title": f"bg:{colors['bg0']} {colors['info']}",
+                "picker.label": f"bg:{colors['surface']} {colors['fg']}",
+                "picker.detail": f"bg:{colors['surface']} {colors['fg2']}",
+                "picker.selected": f"bg:{colors['accent']} {colors['on_accent']}",
+                "picker.hint": f"bg:{colors['surface']} {colors['fg2']}",
+                "transcript": f"bg:{colors['bg0']} {colors['fg']}",
+                "tabs": f"bg:{colors['bg1']} {colors['fg']}",
+                "sidebar": f"bg:{colors['bg1']} {colors['fg2']}",
+                "sidebar.divider": f"bg:{colors['bg0']} {colors['border']}",
+                "sidebar.heading": f"bg:{colors['bg1']} {colors['fg']} bold",
+                "sidebar.label": f"bg:{colors['bg1']} {colors['fg2']}",
+                "sidebar.value": f"bg:{colors['bg1']} {colors['fg']}",
+                "sidebar.muted": f"bg:{colors['bg1']} {colors['fg2']}",
+                "message.user": f"bg:{colors['bg0']} {colors['fg']} bold",
+                "message.assistant": f"bg:{colors['bg0']} {colors['accent']} bold",
+                "message.error": f"bg:{colors['bg0']} {colors['error']}",
+                "message.tool": f"bg:{colors['bg0']} {colors['warning']} italic",
+                "message.heading": f"bg:{colors['bg0']} {colors['fg']} bold",
+                "message.heading.1": f"bg:{colors['bg0']} {colors['fg']} bold",
+                "message.heading.2": f"bg:{colors['bg0']} {colors['fg']} bold",
+                "message.table": f"bg:{colors['bg0']} {colors['fg']}",
+                "message.table.header": f"bg:{colors['surface']} {colors['fg']} bold",
+                "message.table.border": f"bg:{colors['bg0']} {colors['faint']}",
+                "message.code": f"bg:{colors['bg1']} {colors['fg']}",
+                "message.code.label": f"bg:{colors['bg0']} {colors['info']}",
+                "message.code.border": f"bg:{colors['bg1']} {colors['faint']}",
+                "message.code.comment": colors["fg2"],
+                "message.code.added": colors["success"],
+                "message.code.removed": colors["error"],
+                "message.quote": f"bg:{colors['bg0']} {colors['fg2']} italic",
+                "message.rule": f"bg:{colors['bg0']} {colors['faint']}",
+                "message.inline_code": f"bg:{colors['elevated']} {colors['info']}",
+                "message.link": f"bg:{colors['bg0']} {colors['accent']} underline",
                 "message.bold": "bold",
                 "message.italic": "italic",
-                "footer": "bg:#151923 #8b93a4",
-                "footer.path": "bg:#151923 #8be9fd",
-                "footer.state": "bg:#151923 #f4c97b",
+                "footer": f"bg:{colors['bg1']} {colors['fg2']}",
+                "footer.path": f"bg:{colors['bg1']} {colors['fg']}",
+                "footer.busy": f"bg:{colors['bg1']} {colors['accent']}",
+                "footer.state": f"bg:{colors['bg1']} {colors['fg2']}",
             }),
-            min_redraw_interval=0.025, full_screen=True, mouse_support=Condition(lambda: self.mouse_support), refresh_interval=0.12,
+            min_redraw_interval=0.025, full_screen=True, mouse_support=Condition(lambda: self.mouse_support),
             terminal_size_polling_interval=0.35, erase_when_done=False,
-            cursor=SimpleCursorShapeConfig(CursorShape.BLINKING_BEAM),
+            cursor=SimpleCursorShapeConfig(cursor),
         )
 
     def _center(self, container):
@@ -729,19 +755,24 @@ class JarvisTUI:
             Window(width=Dimension(weight=1), style="class:app"),
         ], style="class:app")
 
-    def _load_details(self) -> None:
+    async def _load_details(self) -> None:
         try:
-            status = self.cli.request("/api/jarvis/status", timeout=3)
-            catalog = self.cli.request("/api/jarvis/agents", timeout=3)
+            context, catalog = await asyncio.gather(
+                asyncio.to_thread(self.cli.git_context),
+                asyncio.to_thread(self.cli.request, "/api/jarvis/agents", timeout=3),
+            )
+            self.branch = next((line.partition(": ")[2] for line in context.splitlines()
+                                if line.startswith("Git branch:")), self.branch)
             self.agents = catalog.get("agents", [])
             self.tools = catalog.get("tools", [])
-            general = next((m for m in status.get("models", [])
-                            if m.get("id") == "general" and m.get("installed")), None)
-            self.model = str((general or {}).get("name") or "local Ollama")
-        except Exception as exc:
-            if not self.busy:
-                self.status = self.cli.display_error(exc)
-        self.app.invalidate()
+            general = next((agent for agent in self.agents
+                            if agent.get("id") == "general" and agent.get("model_available")), None)
+            if general and self.model == "local Ollama":
+                self.model = str(general.get("model") or self.model)
+        except (OSError, RuntimeError, ValueError):
+            return
+        finally:
+            self.app.invalidate()
 
     def _attachment_line(self):
         names = "   ".join(f"[{index}] {path.name}" for index, path in enumerate(self.attachments, 1))
@@ -929,11 +960,7 @@ class JarvisTUI:
     def _footer(self):
         cols = max(12, self.app.output.get_size().columns)
         folder = Path(self.workspace).name or self.workspace
-        if self.busy:
-            frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-            state = frames[int(time.monotonic() * 10) % len(frames)] + " " + self.status
-        else:
-            state = self.status if self.status != "Ready" else (self.last_usage or "Ready")
+        state = self.status if self.busy or self.status != "Ready" else (self.last_usage or "Ready")
         left = f" {folder}  /  {self.mode.title()} "
         right = f" {state} "
         if cols >= 92:
@@ -944,7 +971,7 @@ class JarvisTUI:
         return FormattedText([
             ("class:footer.path", left),
             ("class:footer", gap),
-            ("class:footer.state", right),
+            ("class:footer.busy" if self.busy else "class:footer.state", right),
         ])
 
     def _transcript(self):
@@ -953,9 +980,22 @@ class JarvisTUI:
         available = max(12, cols - (42 if self._sidebar_visible() else 0))
         width = min(110, max(10, available - 4))
         margin = " " * min(4, max(0, (available - width) // 2))
+        fields = ("role", "model", "usage", "elapsed", "text", "activity")
+        messages_key = tuple(tuple(message.get(field) for field in fields) for message in messages_snapshot)
+        key = (width, margin, self.model, messages_key)
+        if key != self._transcript_key:
+            self._rebuild_transcript(messages_snapshot, width, margin)
+            self._transcript_key = key
+        if self._follow_transcript:
+            self._transcript_cursor_line = self._rendered_line_count
+        if self._selection_bounds():
+            return FormattedText(self._highlight_selection(self._transcript_frame))
+        return self._transcript_frame
+
+    def _rebuild_transcript(self, messages: list[dict[str, str]], width: int, margin: str) -> None:
         result: list[tuple[str, str]] = []
         cache = {}
-        for index, message in enumerate(messages_snapshot):
+        for index, message in enumerate(messages):
             if index:
                 result.append(("", "\n"))
             role = message.get("role")
@@ -983,24 +1023,21 @@ class JarvisTUI:
             cache[key] = rendered
             result.extend(rendered)
         self._render_cache = cache
-        indented = []
+        indented = FormattedText()
         line_start = True
         for style, text in result:
             for piece in text.splitlines(keepends=True):
-                if line_start and piece != "\n":
+                if margin and line_start and piece != "\n":
                     indented.append(("", margin))
                 indented.append((style, piece))
                 line_start = piece.endswith("\n")
-        result = indented
         if self._selection_width != width:
             self._clear_selection()
             self._selection_width = width
-        self._transcript_text = "".join(text for _, text in result)
+        self._transcript_frame = indented
+        self._transcript_text = "".join(text for _, text in indented)
         self._transcript_offsets = [0, *(match.end() for match in re.finditer("\n", self._transcript_text))]
-        self._rendered_line_count = sum(text.count("\n") for _, text in result)
-        if self._follow_transcript:
-            self._transcript_cursor_line = self._rendered_line_count
-        return FormattedText(self._highlight_selection(result))
+        self._rendered_line_count = len(self._transcript_offsets) - 1
 
     def _render_message_body(self, body: str, width: int) -> list[tuple[str, str]]:
         body = TERMINAL_CONTROLS.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
@@ -1786,6 +1823,10 @@ class JarvisTUI:
                      "Launch it? **Yes / No**")
 
     async def _launch(self, argv: list[str]) -> None:
+        name = Path(argv[1]).name
+        opening = f"Opening {name}"
+        self.status = opening
+        self.app.invalidate()
         try:
             with tempfile.TemporaryFile() as log:
                 process = await asyncio.create_subprocess_exec(
@@ -1795,7 +1836,7 @@ class JarvisTUI:
                 try:
                     code = await asyncio.wait_for(process.wait(), timeout=0.6)
                 except TimeoutError:
-                    self._append("tool", f"Launched **{Path(argv[1]).name}** (PID {process.pid}).")
+                    self._append("tool", f"Launched **{name}** (PID {process.pid}).")
                 else:
                     log.seek(0)
                     detail = log.read(2000).decode(errors="replace").strip()
@@ -1803,6 +1844,10 @@ class JarvisTUI:
                                  f"Qt Quick exited with status {code}." + ("\n" + detail if detail else ""))
         except (OSError, ValueError) as exc:
             self._append("error", str(exc))
+        finally:
+            if self.status == opening:
+                self.status = "Ready"
+                self.app.invalidate()
 
     def _preview_admin(self, argv: list[str], activity: dict[str, str] | None = None) -> None:
         self.pending_admin = argv
@@ -2086,7 +2131,7 @@ class JarvisTUI:
             return
         if self._local_input(text):
             return
-        if not self.attachments and imagegen.requested_prompt(text):
+        if not self.attachments and requested_prompt(text):
             self._ask(text, "chat")
             return
         redesign = re.match(
@@ -2102,6 +2147,9 @@ class JarvisTUI:
             self.has_saved_history = False
             self.messages.clear()
             self._clear_selection()
+            self._rebuild_transcript([], self._selection_width, "")
+            self._transcript_key = None
+            self.transcript.reset()
             self.session_title = "New session"
             self.repository_path = None
             self.context_sources = []
@@ -2198,9 +2246,9 @@ class JarvisTUI:
             else:
                 self._append("error", "Choose ask, plan, build, or review.")
         elif text == "/agents":
-            self._show_agents()
+            self._show_catalog()
         elif text == "/tools":
-            self._show_tools()
+            self._show_catalog(tools=True)
         elif text == "/context":
             self._append("assistant", f"Workspace: {self.workspace}\nBranch: {self.branch}\nSession: {self.session}\nMode: {self.mode}\nAgent: selected per request\nModel: {self.model}\nTools: " + ", ".join(str(t.get("id")) for t in self.tools), agent="JARVIS context", model="local runtime")
         elif not self.attachments and not text.startswith("/") and self._is_artifact_followup(text):
@@ -2323,6 +2371,8 @@ class JarvisTUI:
 
     async def _stream(self, prompt: str, mode: str, answer: dict[str, str],
                       images: tuple[Path | ClipboardImage, ...] = (), *, skill: str | None = None) -> None:
+        import httpx
+
         payload: dict[str, Any] = {}
         started = time.monotonic()
         speech = jarvis_voice.SpeechBuffer() if self.voice_enabled else None
@@ -2348,7 +2398,7 @@ class JarvisTUI:
                 speech_queue.put_nowait(sentence)
 
         try:
-            context = self.cli.git_context()
+            context = await asyncio.to_thread(self.cli.git_context)
             if self.last_admin_result:
                 context = f"{context}\n\n{self.last_admin_result}"
             payload = {"prompt": prompt, "session_id": self.session, "mode": mode,
@@ -2471,7 +2521,7 @@ class JarvisTUI:
 
         async def invoke() -> None:
             try:
-                result = await run_in_terminal(action, render_cli_done=True)
+                result = await run_in_terminal(action, render_cli_done=True, in_executor=True)
                 if isinstance(result, dict) and result.get("kind") == "project":
                     self.last_artifact = result
                     if label == "Calculator redesign":
@@ -2501,15 +2551,21 @@ class JarvisTUI:
         self.app.invalidate()
         self.app.create_background_task(invoke())
 
-    def _show_agents(self) -> None:
-        try:
-            catalog = self.cli.request("/api/jarvis/agents", timeout=5)
+    def _show_catalog(self, *, tools: bool = False) -> None:
+        def display(catalog):
             self.agents, self.tools = catalog.get("agents", []), catalog.get("tools", [])
-            text = "\n".join(f"{x.get('name', x.get('id'))} · {x.get('model') or 'local tools'}"
-                             for x in self.agents)
-            self._append("assistant", text or "No agents registered.", agent="JARVIS agents", model="LocalMind")
-        except Exception as exc:
-            self._append("error", self.cli.display_error(exc))
+            if tools:
+                text = "\n\n".join(
+                    f"{tool.get('id')} · {tool.get('permission')} · agents: {', '.join(tool.get('agents', []))}\n"
+                    f"{tool.get('description', '')}" for tool in self.tools
+                )
+                self._append("assistant", text or "No tools registered.", model="LocalMind registry")
+            else:
+                text = "\n".join(f"{agent.get('name', agent.get('id'))} · {agent.get('model') or 'local tools'}"
+                                 for agent in self.agents)
+                self._append("assistant", text or "No agents registered.", model="LocalMind")
+
+        self._request_panel("/api/jarvis/agents", "Loading tools" if tools else "Loading agents", display)
 
     def _model_action(self, selector: str = "") -> None:
         if selector.lower() == "auto":
@@ -2575,6 +2631,8 @@ class JarvisTUI:
                 return
             field = fields[arguments[0]]
             value = arguments[1]
+            from backend.runtime.manager import RuntimeOptions
+
             try:
                 proposed = RuntimeOptions(**{
                     **self.runtime_options,
@@ -2667,38 +2725,45 @@ class JarvisTUI:
 
         self.app.create_background_task(read_report())
 
-    def _show_tools(self) -> None:
-        try:
-            catalog = self.cli.request("/api/jarvis/agents", timeout=5)
-            self.tools = catalog.get("tools", [])
-            text = "\n\n".join(f"{x.get('id')} · {x.get('permission')} · agents: {', '.join(x.get('agents', []))}\n{x.get('description', '')}"
-                               for x in self.tools)
-            self._append("assistant", text or "No tools registered.", agent="JARVIS tools", model="Shared LocalMind registry")
-        except Exception as exc:
-            self._append("error", self.cli.display_error(exc))
+    def _request_panel(self, endpoint: str, label: str, render, data: dict | None = None) -> None:
+        self.busy = True
+        self.status = label
+        self.app.invalidate()
+
+        async def load() -> None:
+            try:
+                args = (endpoint,) if data is None else (endpoint, data)
+                result = await asyncio.to_thread(self.cli.request, *args, timeout=5)
+                render(result)
+            except Exception as exc:
+                self._append("error", self.cli.display_error(exc))
+            finally:
+                self.busy = False
+                self.status = "Ready"
+                self.app.invalidate()
+
+        self.app.create_background_task(load())
 
     def _show_status(self) -> None:
-        try:
-            data = self.cli.request("/api/jarvis/status", timeout=5)
+        def display(data):
             runtime = data.get("runtime", {})
-            text = f"Ollama: {'online' if runtime.get('ollamaAvailable') else 'offline'}\nCloud fallback: disabled\nLoaded models: {', '.join(runtime.get('loadedModels', [])) or 'none'}\nAgents: {len(self.agents)} · tools: {len(self.tools)}"
-            self._append("assistant", text, agent="JARVIS status", model="LocalMind")
-        except Exception as exc:
-            self._append("error", self.cli.display_error(exc))
+            availability = "online" if runtime.get("ollamaAvailable") else "offline"
+            models = ", ".join(runtime.get("loadedModels", [])) or "none"
+            text = (f"Ollama: {availability}\nCloud fallback: disabled\nLoaded models: {models}\n"
+                    f"Agents: {len(self.agents)} · tools: {len(self.tools)}")
+            self._append("assistant", text, model="LocalMind")
+
+        self._request_panel("/api/jarvis/status", "Checking runtime status", display)
 
     def _show_memory(self) -> None:
-        try:
-            data = self.cli.request("/api/jarvis/memory", timeout=5)
-            self._append("assistant", data.get("content") or "No saved memory.", agent="JARVIS memory", model="MEMORY.md")
-        except Exception as exc:
-            self._append("error", self.cli.display_error(exc))
+        self._request_panel("/api/jarvis/memory", "Reading memory", lambda data:
+                            self._append("assistant", data.get("content") or "No saved memory.",
+                                         model="MEMORY.md"))
 
     def _remember(self, note: str) -> None:
-        try:
-            data = self.cli.request("/api/jarvis/memory/notes", {"note": note[:2000]}, timeout=5)
-            self._append("assistant", f"Saved to {data['path']}", agent="JARVIS memory", model="MEMORY.md")
-        except Exception as exc:
-            self._append("error", self.cli.display_error(exc))
+        self._request_panel("/api/jarvis/memory/notes", "Saving memory", lambda data:
+                            self._append("assistant", f"Saved to {data['path']}", model="MEMORY.md"),
+                            {"note": note[:2000]})
 
     def _copy_last_response(self, *, code_only: bool = False) -> None:
         last = next((m.get("text", "") for m in reversed(self.messages) if m.get("role") == "assistant" and m.get("text")), "")
@@ -2745,11 +2810,28 @@ class JarvisTUI:
             self.status = "Clipboard tool unavailable (install wl-clipboard or xclip)"
         self.app.invalidate()
 
-    def run(self) -> None:
-        def start() -> None:
-            self.app.create_background_task(asyncio.to_thread(self._load_details))
+    def run(self, *, prepare=None) -> None:
+        async def initialize() -> None:
+            if prepare is not None:
+                try:
+                    await asyncio.to_thread(prepare)
+                except Exception as exc:
+                    self.busy = False
+                    self.status = "Local runtime unavailable"
+                    self._append("error", self.cli.display_error(exc))
+                    return
+            self.busy = False
+            self.status = "Ready"
             if not self.fresh:
                 self._history_action("startup")
+            self.app.create_background_task(self._load_details())
+            self.app.invalidate()
+
+        def start() -> None:
+            if prepare is not None:
+                self.busy = True
+                self.status = "Connecting to LocalMind"
+            self.app.create_background_task(initialize())
 
         self.app.run(pre_run=start)
 
