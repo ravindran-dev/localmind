@@ -4,7 +4,13 @@ import struct
 
 import pytest
 
-from scripts.jarvis_voice import WAKE_WORD, SilenceGate, SpeechBuffer, speech_text
+from scripts.jarvis_voice import (
+    SPEECH_CHAR_BUDGET,
+    WAKE_WORD,
+    SilenceGate,
+    SpeechBuffer,
+    speech_text,
+)
 
 
 def pcm(level: int, samples: int = 1600) -> bytes:
@@ -64,10 +70,22 @@ def test_speech_text_skips_code_blocks():
 
 
 def test_speech_text_is_capped_at_a_word_boundary():
-    text = speech_text("word " * 1000)
-    assert len(text) <= 1800
+    text = speech_text("word " * 2000)
+    assert len(text) <= SPEECH_CHAR_BUDGET
     assert not text.endswith(" ")
     assert set(text.split()) == {"word"}
+
+
+def test_speech_text_reads_a_full_default_reply():
+    # About 1024 tokens of plain prose, the default JARVIS reply ceiling.
+    reply = "This sentence is about fifty characters long. " * 80
+    assert len(reply.strip()) > 1800
+    assert speech_text(reply) == reply.strip()
+
+
+def test_speech_text_takes_a_custom_limit():
+    text = speech_text("alpha beta gamma delta", limit=12)
+    assert text == "alpha beta"
 
 
 # ---- speech buffer: sentences from a streaming reply
@@ -97,10 +115,29 @@ def test_buffer_handles_a_fence_split_across_chunks():
 def test_buffer_stops_after_its_character_budget():
     buffer = SpeechBuffer()
     total = []
-    for _ in range(40):
+    for _ in range(80):
         total += buffer.feed("This sentence is about fifty characters long. " * 2)
-    assert sum(len(chunk) for chunk in total) <= 1800
+    assert sum(len(chunk) for chunk in total) <= SPEECH_CHAR_BUDGET
     assert buffer.feed("More text. ", final=True) == []
+
+
+def test_buffer_speaks_a_long_reply_past_the_old_1800_character_cut():
+    sentences = spoken(SpeechBuffer(), "This sentence is about fifty characters long. " * 80)
+    assert len(sentences) == 80
+    assert sum(len(chunk) for chunk in sentences) > 1800
+
+
+def test_buffer_respects_a_custom_budget_at_a_word_boundary():
+    buffer = SpeechBuffer(budget=20)
+    chunks = spoken(buffer, "One two three four five six seven.")
+    assert chunks == ["One two three four"]
+    assert buffer.remaining == 0
+    assert buffer.feed("More text.", final=True) == []
+
+
+def test_buffer_never_speaks_a_word_fragment_when_the_budget_runs_out():
+    buffer = SpeechBuffer(budget=3)
+    assert spoken(buffer, "Supercalifragilistic is long.") == []
 
 
 def test_first_chunk_starts_early_on_a_long_unfinished_sentence():

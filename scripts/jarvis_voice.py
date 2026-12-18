@@ -38,6 +38,9 @@ WAKE_WORD = re.compile(
     re.IGNORECASE,
 )
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# Characters of one reply that are read aloud. Long enough for a full default
+# reply (about 1024 tokens); the rest stays on screen.
+SPEECH_CHAR_BUDGET = 4800
 
 
 def readiness() -> dict[str, bool]:
@@ -73,14 +76,14 @@ def desktop_voice_model() -> Path:
     return RYAN if RYAN.is_file() and RYAN.with_suffix(".onnx.json").is_file() else PIPER
 
 
-def speech_text(markdown: str) -> str:
+def speech_text(markdown: str, limit: int = SPEECH_CHAR_BUDGET) -> str:
     text = re.sub(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\Z)", "", markdown)
     text = re.sub(r"!?\[([^\]]+)\]\([^\n)]+\)", r"\1", text)
     text = re.sub(r"https?://\S+", "", text)
     text = re.sub(r"(?m)^\s*(?:[#>]+|[-*+])\s+", "", text)
     text = " ".join(text.replace("`", "").replace("**", "").split())
-    if len(text) > 1800:
-        return text[:1800].rsplit(" ", 1)[0]
+    if len(text) > limit:
+        return text[:limit].rsplit(" ", 1)[0]
     return text
 
 
@@ -108,10 +111,10 @@ class SilenceGate:
 class SpeechBuffer:
     """Extract speakable sentences while the model streams Markdown."""
 
-    def __init__(self, *, first_chunk_chars: int = 0) -> None:
+    def __init__(self, *, first_chunk_chars: int = 0, budget: int = SPEECH_CHAR_BUDGET) -> None:
         self.pending = ""
         self.fence = ""
-        self.remaining = 1800
+        self.remaining = budget
         self.first_chunk_chars = first_chunk_chars
 
     def feed(self, text: str, *, final: bool = False) -> list[str]:
@@ -149,10 +152,15 @@ class SpeechBuffer:
                 segment, self.pending = line[:boundary], line[boundary + 1:]
             else:
                 break
-            plain = speech_text(segment)[:self.remaining]
+            plain = speech_text(segment)
+            if len(plain) > self.remaining:
+                # Out of budget: end on a whole word and stop reading aloud.
+                cut = plain[:self.remaining + 1]
+                plain = cut.rsplit(" ", 1)[0].rstrip() if " " in cut else ""
+                self.remaining = 0
             if plain:
                 chunks.append(plain)
-                self.remaining -= len(plain)
+                self.remaining = max(0, self.remaining - len(plain))
                 self.first_chunk_chars = 0
         return chunks
 

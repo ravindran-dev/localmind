@@ -35,6 +35,7 @@ from backend.jarvis.presentation import (
     nizho_update_markdown,
     process_list_markdown,
 )
+from backend.jarvis.reply_budget import GENERAL_TOKENS, default_reply_tokens
 from backend.jarvis.workflow import clear_checkpoint, jarvis_graph
 from backend.orchestrator.engine import orchestrator
 from backend.router.engine import router_engine
@@ -567,7 +568,7 @@ class JarvisRequest(BaseModel):
     workspace_path: str | None = Field(default=None, max_length=4096)
     response_format: str | dict[str, Any] | None = None
     stream: bool = False
-    max_tokens: int = Field(default=384, ge=64, le=8192)
+    max_tokens: int = Field(default=GENERAL_TOKENS, ge=64, le=8192)
     reasoning_scale: float | str | None = None
     chat_model: str | None = Field(default=None, min_length=1, max_length=256)
     runtime_options: RuntimeOptions | None = None
@@ -1386,14 +1387,9 @@ def jarvis_chat(req: JarvisRequest, request: Request):
     if image_explanation and reasoning_scale is None:
         reasoning_scale = "off"
     if "max_tokens" not in req.model_fields_set:
-        if image_explanation:
-            max_tokens = 384
-        elif category == "quick":
-            max_tokens = 256 if len(safe_prompt) < 800 else 512
-        elif repo_overview:
-            max_tokens = 512
-        else:
-            max_tokens = 1024 if category == "coding" else 512
+        max_tokens = default_reply_tokens(
+            category, safe_prompt, image_explanation=image_explanation, repo_overview=repo_overview,
+        )
     evidence_collected = bool(evidence)
     if evidence and evidence.get("kind") in {"nizho_privacy", "nizho_pulse", "nizho_agent_audit"}:
         evidence_collected = evidence["available"] or any(
