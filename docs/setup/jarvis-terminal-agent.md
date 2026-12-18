@@ -77,6 +77,8 @@ chat accepts `--num-ctx`, `--num-gpu`, `--model`, and `--effort`.
 
 ### Voice
 
+The Dmon desktop overlay uses `@jarvis voice listen [--wake]` to receive microphone events as JSON lines and `@jarvis voice say` to play text from standard input. Dmon detects “Jarvis” with PocketSphinx and speaks with Piper’s Ryan voice. Use `@jarvis ask --stream-json --speak --shared -- "Your question"` to stream a reply in the current JARVIS conversation and play it as it arrives.
+
 Voice uses PipeWire, a local multilingual Whisper Base model for transcription,
 and Piper’s English Lessac voice for playback. Run `@jarvis voice setup` once
 to download the speech models and dependencies.

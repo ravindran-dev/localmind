@@ -43,6 +43,13 @@ def test_voice_detects_pause_and_streams_prose_without_fenced_code():
     assert speech.feed(" to calculate.", final=True) == ["Press Enter to calculate."]
 
 
+def test_desktop_speech_starts_before_a_long_first_sentence_finishes():
+    speech = jarvis_voice.SpeechBuffer(first_chunk_chars=38)
+    assert speech.feed("The sky looks blue because ") == []
+    assert speech.feed("shorter wavelengths of light ") == ["The sky looks blue because shorter"]
+    assert speech.feed("scatter strongly.", final=True) == ["wavelengths of light scatter strongly."]
+
+
 def test_local_skill_install_and_scheduled_evidence_lifecycle(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     source = tmp_path / "SKILL.md"

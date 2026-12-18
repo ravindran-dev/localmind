@@ -10,9 +10,11 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import wave
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -22,10 +24,19 @@ WHISPER = DATA / "whisper-base"
 WHISPER_FILES = ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt")
 PIPER_PATH = "en/en_US/lessac/medium/en_US-lessac-medium.onnx"
 PIPER = DATA / "piper" / PIPER_PATH
+RYAN_PATH = "en/en_US/ryan/medium/en_US-ryan-medium.onnx"
+RYAN = DATA / "piper" / RYAN_PATH
 MAX_RECORD_SECONDS = 30
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 1600
+DESKTOP_START_SECONDS = 8
+DESKTOP_UTTERANCE_SECONDS = 15
+DESKTOP_PAUSE_SAMPLES = int(SAMPLE_RATE * 0.85)
 SENTENCE_END = re.compile(r"[.!?…](?:[\"'”’)]*)(?=\s)")
+WAKE_WORD = re.compile(
+    r"^\W*(?:(?:hey|hi|okay|ok)[ ,]+)?(?:jarvis|jervis|jar vice)\b[\s,.!?:;–—-]*",
+    re.IGNORECASE,
+)
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
@@ -50,12 +61,16 @@ def setup_models() -> None:
         "Systran/faster-whisper-base", revision="ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
         local_dir=WHISPER, allow_patterns=list(WHISPER_FILES), token=False,
     )
+    voice_files = [file for voice in (PIPER_PATH, RYAN_PATH)
+                   for file in (voice, voice + ".json", str(Path(voice).parent / "MODEL_CARD"))]
     snapshot_download(
         "rhasspy/piper-voices", revision="7d1912925c997866f80a3948d2122926c87a6058",
-        local_dir=DATA / "piper", allow_patterns=[
-            PIPER_PATH, PIPER_PATH + ".json", str(Path(PIPER_PATH).parent / "MODEL_CARD"),
-        ], token=False,
+        local_dir=DATA / "piper", allow_patterns=voice_files, token=False,
     )
+
+
+def desktop_voice_model() -> Path:
+    return RYAN if RYAN.is_file() and RYAN.with_suffix(".onnx.json").is_file() else PIPER
 
 
 def speech_text(markdown: str) -> str:
@@ -93,10 +108,11 @@ class SilenceGate:
 class SpeechBuffer:
     """Extract speakable sentences while the model streams Markdown."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, first_chunk_chars: int = 0) -> None:
         self.pending = ""
         self.fence = ""
         self.remaining = 1800
+        self.first_chunk_chars = first_chunk_chars
 
     def feed(self, text: str, *, final: bool = False) -> list[str]:
         if not self.remaining:
@@ -126,29 +142,217 @@ class SpeechBuffer:
             elif newline or final:
                 segment = line
                 self.pending = rest
+            elif self.first_chunk_chars and len(line) >= self.first_chunk_chars:
+                boundary = line.rfind(" ", 0, self.first_chunk_chars + 1)
+                if boundary < self.first_chunk_chars // 2:
+                    break
+                segment, self.pending = line[:boundary], line[boundary + 1:]
             else:
                 break
             plain = speech_text(segment)[:self.remaining]
             if plain:
                 chunks.append(plain)
                 self.remaining -= len(plain)
+                self.first_chunk_chars = 0
         return chunks
 
 
-def transcribe_file(audio: Path) -> str:
+def load_whisper():
     os.environ["HF_HUB_OFFLINE"] = "1"
-    import numpy as np
     from faster_whisper import WhisperModel
 
+    return WhisperModel(str(WHISPER), device="cpu", compute_type="int8", local_files_only=True)
+
+
+def pcm_samples(pcm: bytes, *, normalize: bool = False):
+    import numpy as np
+
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    if normalize and samples.size:
+        peak = np.abs(samples).max()
+        if 0 < peak < 0.45:
+            samples *= min(24, 0.45 / peak)
+    return samples
+
+
+def transcribe_pcm(model, pcm: bytes, *, normalize: bool = False, wake: bool = False) -> str:
+    samples = pcm_samples(pcm, normalize=normalize)
+    options = {"vad_parameters": {"threshold": 0.35}} if normalize else {}
+    if wake:
+        options["hotwords"] = "Jarvis"
+    segments, _info = model.transcribe(
+        samples, beam_size=1, vad_filter=True, condition_on_previous_text=False, **options,
+    )
+    return " ".join(segment.text.strip() for segment in segments).strip()
+
+
+def transcribe_file(audio: Path) -> str:
     with wave.open(str(audio), "rb") as recording:
         if (recording.getframerate(), recording.getnchannels(), recording.getsampwidth()) != (16000, 1, 2):
             raise ValueError("Dictation requires 16 kHz mono PCM audio.")
-        frames = recording.readframes((MAX_RECORD_SECONDS + 1) * 16000)
-    samples = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
-    model = WhisperModel(str(WHISPER), device="cpu", compute_type="int8", local_files_only=True)
-    segments, _info = model.transcribe(samples, beam_size=1, vad_filter=True,
-                                       condition_on_previous_text=False)
-    return " ".join(segment.text.strip() for segment in segments).strip()
+        frames = recording.readframes((MAX_RECORD_SECONDS + 1) * SAMPLE_RATE)
+    return transcribe_pcm(load_whisper(), frames)
+
+
+async def listen_desktop(wake: bool, emit: Callable[..., None], finish: asyncio.Event) -> None:
+    """Keep one capture stream open and transcribe speech segments locally."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    model = load_whisper()
+    detector = None
+    if wake and importlib.util.find_spec("pocketsphinx"):
+        from pocketsphinx import Decoder
+
+        detector = Decoder(keyphrase="jarvis", kws_threshold=1e-10, loglevel="ERROR")
+        detector.start_utt()
+    process = await asyncio.create_subprocess_exec(
+        "pw-record", "--raw", f"--rate={SAMPLE_RATE}", "--channels=1", "--format=s16", "-",
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    loop = asyncio.get_running_loop()
+    frame_size = FRAME_SAMPLES * 2
+    waiting = wake
+    woken = False
+    deadline = None if wake else loop.time() + DESKTOP_START_SECONDS
+    vad = VadOptions(
+        threshold=0.35, min_speech_duration_ms=120, min_silence_duration_ms=250, speech_pad_ms=0,
+    )
+    recent = deque(maxlen=16)
+    recording = bytearray()
+    frames = 0
+    last_speech = None
+    try:
+        while not finish.is_set() and (deadline is None or loop.time() < deadline):
+            read_timeout = 3 if deadline is None else min(3, deadline - loop.time())
+            try:
+                frame = await asyncio.wait_for(process.stdout.readexactly(frame_size), read_timeout)
+            except asyncio.IncompleteReadError as exc:
+                raise RuntimeError("PipeWire stopped recording. Check the default microphone.") from exc
+            except TimeoutError:
+                if deadline is not None and loop.time() >= deadline:
+                    break
+                raise RuntimeError("PipeWire did not deliver microphone audio.") from None
+
+            if frames == 0:
+                emit("armed" if waiting else "listening")
+            frames += 1
+            recent.append(frame)
+            if waiting and detector and not woken:
+                detector.process_raw(frame)
+                if detector.hyp():
+                    woken = True
+                    deadline = loop.time() + DESKTOP_START_SECONDS
+                    emit("listening")
+            if not waiting or last_speech is not None:
+                recording.extend(frame)
+            if frames % 3 == 0:
+                pcm = b"".join(recent)
+                samples = pcm_samples(pcm, normalize=True)
+                speech = get_speech_timestamps(samples, vad_options=vad)
+                if speech:
+                    end = frames * FRAME_SAMPLES - len(samples) + speech[-1]["end"]
+                    if last_speech is None:
+                        recording[:] = pcm
+                        last_speech = end
+                        if not waiting:
+                            deadline = loop.time() + DESKTOP_UTTERANCE_SECONDS
+                    else:
+                        last_speech = max(last_speech, end)
+
+            if last_speech is None:
+                continue
+            paused = frames * FRAME_SAMPLES - last_speech >= DESKTOP_PAUSE_SAMPLES
+            if not paused and len(recording) < DESKTOP_UTTERANCE_SECONDS * SAMPLE_RATE * 2:
+                continue
+            if not waiting:
+                break
+
+            transcript = await asyncio.to_thread(
+                transcribe_pcm, model, bytes(recording), normalize=True, wake=True,
+            )
+            if match := WAKE_WORD.match(transcript):
+                transcript = transcript[match.end():].strip()
+                if transcript:
+                    emit("transcript", text=transcript)
+                    return
+                waiting = False
+                deadline = loop.time() + DESKTOP_START_SECONDS
+                if not woken:
+                    emit("listening")
+            elif woken and len(transcript.split()) <= 2:
+                # A confident acoustic hit can arm the next turn even if Whisper
+                # misspelled the name. Only a recognized prefix can send inline text.
+                waiting = False
+                deadline = loop.time() + DESKTOP_START_SECONDS
+            elif woken:
+                detector.end_utt()
+                detector.start_utt()
+                woken = False
+                deadline = None
+                emit("armed")
+            recent.clear()
+            recording.clear()
+            last_speech = None
+
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+        await process.stdout.read()
+        await process.wait()
+
+    if recording and not waiting:
+        emit("transcribing")
+        transcript = transcribe_pcm(model, bytes(recording), normalize=True)
+        if transcript:
+            emit("transcript", text=transcript)
+            return
+    emit("empty")
+
+
+def desktop_voice(args: list[str]) -> int:
+    def emit(event: str, **fields: str) -> None:
+        print(json.dumps({"event": event, **fields}, ensure_ascii=False), flush=True)
+
+    async def run() -> None:
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        loop.add_signal_handler(signal.SIGTERM, task.cancel)
+        if args[0] == "say":
+            await speak(sys.stdin.read(32_000), voice=desktop_voice_model())
+        else:
+            finish = asyncio.Event()
+            fd = sys.stdin.fileno()
+            control_pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
+
+            def receive_control():
+                data = os.read(fd, 64)
+                if b"finish" in data.splitlines():
+                    finish.set()
+                if not data or finish.is_set():
+                    loop.remove_reader(fd)
+
+            if control_pipe:
+                loop.add_reader(fd, receive_control)
+            try:
+                await listen_desktop("--wake" in args, emit, finish)
+            finally:
+                if control_pipe:
+                    loop.remove_reader(fd)
+
+    checks = readiness()
+    required = ("playback", "speech") if args[0] == "say" else ("microphone", "transcription")
+    try:
+        if missing := [name for name in required if not checks[name]]:
+            raise RuntimeError(f"Unavailable: {', '.join(missing)}. Run @jarvis voice setup and check PipeWire.")
+        asyncio.run(run())
+    except asyncio.CancelledError:
+        return 130
+    except (OSError, ValueError, RuntimeError) as exc:
+        emit("error", text=str(exc))
+        return 1
+    return 0
 
 
 def synthesize_file(text: str, audio: Path) -> None:
@@ -240,24 +444,26 @@ async def record_and_transcribe(stop: asyncio.Event, on_transcribing: Callable[[
         return await _run(sys.executable, str(Path(__file__).resolve()), "transcribe", str(audio), timeout=45)
 
 
-async def speak(markdown: str) -> None:
+async def speak(markdown: str, *, voice: Path = PIPER) -> None:
     text = speech_text(markdown)
     if not text:
         return
     async def once():
         yield text
 
-    await speak_stream(once())
+    await speak_stream(once(), voice=voice)
 
 
-async def speak_stream(chunks: AsyncIterator[str]) -> None:
+async def speak_stream(
+    chunks: AsyncIterator[str], *, voice: Path = PIPER, preload: bool = False,
+    on_playing: Callable[[], None] | None = None,
+) -> None:
     """Keep the voice model loaded and play each completed sentence in order."""
-    async for first in chunks:
-        break
-    else:
+    first = None if preload else await anext(chunks, None)
+    if not preload and first is None:
         return
     worker = await asyncio.create_subprocess_exec(
-        sys.executable, str(Path(__file__).resolve()), "synthesize-stream",
+        sys.executable, str(Path(__file__).resolve()), "synthesize-stream", str(voice),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
     )
@@ -265,18 +471,24 @@ async def speak_stream(chunks: AsyncIterator[str]) -> None:
         with tempfile.TemporaryDirectory(prefix="localmind-speech-", dir=os.environ.get("XDG_RUNTIME_DIR")) as directory:
             audio = Path(directory) / "reply.wav"
 
-            async def play(text: str) -> None:
+            async def play(text: str, *, first: bool = False) -> None:
                 request = json.dumps({"text": text, "path": str(audio)}).encode() + b"\n"
                 worker.stdin.write(request)
                 async with asyncio.timeout(35):
                     await worker.stdin.drain()
                     if await worker.stdout.readline() != b"ready\n":
                         raise RuntimeError("The local speech model did not produce audio.")
+                if first and on_playing:
+                    on_playing()
                 await _run("pw-play", str(audio), timeout=150)
 
-            await play(first)
+            started = False
+            if first is not None:
+                await play(first, first=True)
+                started = True
             async for chunk in chunks:
-                await play(chunk)
+                await play(chunk, first=not started)
+                started = True
     finally:
         if worker.returncode is None:
             with suppress(ProcessLookupError):
@@ -293,11 +505,13 @@ if __name__ == "__main__":
     elif command == "synthesize":
         synthesize_file(sys.stdin.read(), Path(args[0]))
     elif command == "synthesize-stream":
-        from piper import PiperVoice
+        from piper import PiperVoice, SynthesisConfig
 
-        voice = PiperVoice.load(PIPER)
+        model_path = Path(args[0]) if args else PIPER
+        voice = PiperVoice.load(model_path)
+        settings = SynthesisConfig(length_scale=0.95) if model_path == RYAN else None
         for line in sys.stdin:
             request = json.loads(line)
             with wave.open(request["path"], "wb") as output:
-                voice.synthesize_wav(request["text"], output)
+                voice.synthesize_wav(request["text"], output, syn_config=settings)
             print("ready", flush=True)

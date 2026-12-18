@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import asyncio
 import hashlib
 import json
 import os
@@ -187,23 +188,34 @@ def ask_once(args: list[str]) -> int:
     from scripts import jarvis_workflows
 
     parser = argparse.ArgumentParser(prog="@jarvis ask")
-    parser.add_argument("--json", action="store_true")
-    parser.add_argument("--model")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true")
+    output.add_argument("--stream-json", action="store_true")
+    parser.add_argument("--speak", action="store_true", help="play streaming replies with Piper")
+    parser.add_argument("--max-tokens", type=int)
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument("--model")
+    models.add_argument("--prefer-fast", action="store_true", help="use the fast profile when it is installed")
     parser.add_argument("--effort", choices=["auto", "off", "low", "medium", "high"])
     parser.add_argument("--num-ctx", type=int)
     parser.add_argument("--num-gpu", type=int)
     parser.add_argument("--skill")
-    parser.add_argument("--session")
+    sessions = parser.add_mutually_exclusive_group()
+    sessions.add_argument("--session")
+    sessions.add_argument("--shared", action="store_true", help="use the current JARVIS conversation")
     parser.add_argument("prompt", nargs="+")
     options = parser.parse_args(args)
+    if options.speak and not options.stream_json:
+        parser.error("--speak requires --stream-json")
     runtime = RuntimeOptions(num_ctx=options.num_ctx, num_gpu=options.num_gpu).model_dump(exclude_none=True)
     prompt = " ".join(options.prompt)
+    shared_session = saved_session() if options.shared else None
     context = git_context()
     if piped := read_stdin():
         context += "\n\nPiped input:\n" + piped
     payload: dict[str, Any] = {
-        "prompt": prompt, "mode": "chat", "stream": False, "context": context,
-        "session_id": options.session or str(uuid.uuid4()),
+        "prompt": prompt, "mode": "chat", "stream": options.stream_json, "context": context,
+        "session_id": shared_session or options.session or str(uuid.uuid4()),
         "workspace_path": str(Path.cwd()), "workspace_id": current_workspace_id(),
     }
     if runtime:
@@ -212,9 +224,23 @@ def ask_once(args: list[str]) -> int:
         payload["skill_instructions"] = jarvis_workflows.skill_context(jarvis_workflows.get_skill(options.skill))
     if options.model and options.model != "auto":
         payload["chat_model"] = options.model
+    elif options.prefer_fast:
+        available = installed_chat_models(request("/api/models", timeout=4))
+        if any(model.get("roleAlias") == "fast" or model.get("id") == "fast" for model in available):
+            payload["chat_model"] = "fast"
     if options.effort and options.effort != "auto":
         payload["reasoning_scale"] = options.effort
+    if options.max_tokens is not None:
+        payload["max_tokens"] = options.max_tokens
+    if options.stream_json:
+        try:
+            asyncio.run(stream_ask(payload, speak=options.speak, create_shared=options.shared and not shared_session))
+        except asyncio.CancelledError:
+            return 130
+        return 0
     result = request("/api/jarvis/chat", payload, timeout=600)
+    if options.shared and not shared_session and not saved_session():
+        set_session(result["session_id"])
     usage = result.get("usage") or {}
     reply = {key: result[key] for key in ("session_id", "response", "model", "agent", "context_used", "presentation", "images")
              if key in result}
@@ -225,6 +251,79 @@ def ask_once(args: list[str]) -> int:
     }
     print(json.dumps(reply, ensure_ascii=False) if options.json else result["response"])
     return 0
+
+
+async def stream_ask(payload: dict[str, Any], *, speak: bool, create_shared: bool) -> None:
+    import httpx
+
+    from scripts import jarvis_voice
+
+    validate_api_endpoint()
+    task = asyncio.current_task()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+
+    def emit(event: str, **fields: Any) -> None:
+        print(json.dumps({"event": event, **fields}, ensure_ascii=False), flush=True)
+
+    speech = jarvis_voice.SpeechBuffer(first_chunk_chars=38) if speak else None
+    queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def utterances():
+        while (sentence := await queue.get()) is not None:
+            yield sentence
+
+    async def play():
+        try:
+            await jarvis_voice.speak_stream(
+                utterances(), voice=jarvis_voice.desktop_voice_model(), preload=True,
+                on_playing=lambda: emit("speaking"),
+            )
+        except (OSError, RuntimeError, TimeoutError) as exc:
+            emit("speech_error", text=str(exc))
+
+    playback = asyncio.create_task(play()) if speech else None
+    answer = []
+    event = ""
+    done = None
+    try:
+        async with httpx.AsyncClient(base_url=API, timeout=60, trust_env=False) as client:
+            async with client.stream("POST", "/api/jarvis/chat", json=payload) as response:
+                if response.is_error:
+                    await response.aread()
+                    raise RuntimeError(f"LocalMind returned HTTP {response.status_code}: {response.text[:800]}")
+                async for line in response.aiter_lines():
+                    if line.startswith("event: "):
+                        event = line[7:]
+                    elif line.startswith("data: ") and line[6:] != "[DONE]":
+                        item = json.loads(line[6:])
+                        if event == "token":
+                            chunk = item["text"]
+                            answer.append(chunk)
+                            emit("token", text=chunk)
+                            if speech:
+                                for sentence in speech.feed(chunk):
+                                    queue.put_nowait(sentence)
+                        elif event == "error":
+                            raise RuntimeError(item.get("error") or "LocalMind could not generate a reply.")
+                        elif event == "done":
+                            done = item
+                            break
+        if done is None:
+            raise RuntimeError("LocalMind closed the stream before completing the reply.")
+        if create_shared and not saved_session():
+            set_session(done["session_id"])
+        if speech:
+            for sentence in speech.feed("", final=True):
+                queue.put_nowait(sentence)
+            queue.put_nowait(None)
+            await playback
+        emit("done", response="".join(answer), **done)
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"LocalMind’s reply stream failed: {exc or type(exc).__name__}") from exc
+    finally:
+        if playback and not playback.done():
+            playback.cancel()
+            await asyncio.gather(playback, return_exceptions=True)
 
 
 def manage_skills(args: list[str]) -> int:
@@ -2497,8 +2596,10 @@ def main() -> int:
                     check=False,
                 )
                 return result.returncode
+            if args[1:] in (["listen"], ["listen", "--wake"], ["say"]):
+                return jarvis_voice.desktop_voice(args[1:])
             if args[1:] not in ([], ["status"]):
-                raise ValueError("Use @jarvis voice setup or @jarvis voice status.")
+                raise ValueError("Use @jarvis voice setup, status, listen [--wake], or say.")
             checks = jarvis_voice.readiness()
             print(json.dumps(checks, indent=2))
             return 0 if all(checks.values()) else 1

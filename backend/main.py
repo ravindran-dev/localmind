@@ -3,12 +3,15 @@ import json
 import sqlite3
 import time
 import uuid
+from collections.abc import Generator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -57,6 +60,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(LocalHTTPMiddleware)
+
+
+class JarvisStreamingResponse(StreamingResponse):
+    def __init__(self, events: Generator[str, None, None]):
+        super().__init__(events, media_type="text/event-stream")
+        self.events = events
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette can stop iterating on disconnect without closing a sync
+            # generator. Close it explicitly to release the Ollama slot.
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self.events.close)
 
 
 # Seed initial models and workflows if database is empty
@@ -1631,7 +1649,7 @@ def jarvis_chat(req: JarvisRequest, request: Request):
                            f"LocalMind did not complete this request. Error: {safe_detail}")
                 yield f"event: agent\ndata: {json.dumps({'name': role, 'status': 'failed', 'detail': message})}\n\n"
                 yield f"event: error\ndata: {json.dumps({'error': message, 'stage': stage, 'model': model_id, 'type': exc.__class__.__name__})}\n\n"
-        return StreamingResponse(token_events(), media_type="text/event-stream")
+        return JarvisStreamingResponse(token_events())
     if measured_answer:
         _save_jarvis_turn(session_id, safe_prompt, measured_answer, model_id, safe_context)
         return {"session_id": session_id, "model": model_id, "agent": "system",
