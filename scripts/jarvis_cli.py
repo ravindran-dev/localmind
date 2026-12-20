@@ -1392,12 +1392,13 @@ def install_desktop_calculator(*, update: bool = False) -> tuple[Path, Path]:
         f"Exec={quote_exec(runner)} {quote_exec(str(entry))}\n"
         "Terminal=false\nCategories=Utility;Calculator;\n"
     )
-    files = ((entry, (ROOT / "scripts/templates/nizho-calculator.qml").read_bytes()),
+    files = ((entry, (ROOT / "scripts/templates/desktop-calculator.qml").read_bytes()),
              (launcher, desktop.encode("utf-8")))
     # Match exact bundled releases so that updates preserve locally edited installations.
     bundled_releases = {
         "2f055e8955d07eef44471b1d0906a344d15c92ca350eb861da5a24d867ea9928",
         "00358ae9c2d287d16bbb558d185fef40809d9bc4c0660ac2785305def57dd30a",
+        "18a8f791b18d1b42fd935b421522b6ecddf39af3f5ffe92773ca30ee46b75500",
     }
 
     def existing(path: Path, content: bytes) -> bytes | None:

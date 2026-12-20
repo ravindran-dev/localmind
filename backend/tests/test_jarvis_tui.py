@@ -483,6 +483,11 @@ def test_calculator_is_a_desktop_app_and_followups_use_installed_files(tmp_path,
     assert "is installed as a Qt Quick desktop app" in tui.messages[-1]["text"]
     assert tui._local_input("/calculator")
     assert tui.pending_launch == ["/test/qml6", str(entry)]
+    templates = jarvis_cli.ROOT / "scripts/templates"
+    assert entry.read_bytes() == (templates / "desktop-calculator.qml").read_bytes()
+    entry.write_bytes((templates / "nizho-calculator.qml").read_bytes())
+    assert jarvis_cli.install_desktop_calculator(update=True) == (entry, launcher)
+    assert entry.read_bytes() == (templates / "desktop-calculator.qml").read_bytes()
     entry.write_text("local edits")
     with pytest.raises(RuntimeError, match="overwritten"):
         jarvis_cli.install_desktop_calculator()
