@@ -9,6 +9,20 @@ from backend.database import get_db_connection
 from backend.security.trust import trust_layer
 
 RECENT_MESSAGES = 12
+_WINDOW_STEP = 6
+
+
+def recent_window(total: int) -> int:
+    """How many saved messages to send, moving the start only every few turns.
+
+    Ollama reuses its cache up to the first changed token. Dropping the oldest
+    message on every turn would make it read the whole conversation again.
+    """
+    if total <= RECENT_MESSAGES:
+        return total
+    return RECENT_MESSAGES + (total - RECENT_MESSAGES) % _WINDOW_STEP
+
+
 _IGNORED = frozenset(
     "about after again also and another any are around before both can continue could did does doing "
     "earlier explain find for from get give got had has have help here how into just like more only "

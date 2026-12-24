@@ -46,6 +46,38 @@ LocalMind serves JARVIS through the same loopback FastAPI and Ollama gateway use
 
 Piped input is capped at 64 KiB and redacted before model use. Ordinary shell history contributes only command text/exit metadata when an integration explicitly supplies it; it never claims to know prior stdout. This installation does not add shell hooks or completions.
 
+### The prompt box
+
+| Keys | What they do |
+| --- | --- |
+| **↑ / ↓** | Move through the draft, then through earlier prompts from every session. Your unfinished draft comes back at the end. **Ctrl+P / Ctrl+N** skip straight to earlier prompts. |
+| **Ctrl+R** | Search earlier prompts. **Enter** puts one in the composer, **Ctrl+R** goes to an older match, **Esc** returns to the draft. |
+| **@** | Pick a project file. JARVIS reads up to four attached files with the message. Outside a project, `@` lists the Git checkouts in your home directory. |
+| **!COMMAND** | Preview a command as your user, like `/run-user`. |
+| **Enter** during a reply | Queue the message. It is sent when the reply ends. **↑** in an empty composer brings it back, and **Esc** stops the reply and returns everything queued. |
+| **Ctrl+← / →**, **Alt+B / F** | Move by word. |
+| **Ctrl+Backspace**, **Ctrl+W**, **Ctrl+Delete** | Delete a word. **Ctrl+Y** puts back what the first two deleted. |
+| **Ctrl+Z**, **Ctrl+Shift+Z** | Undo and redo. |
+| **Shift+arrows** or a mouse drag | Select part of the draft. Typing replaces it and **Ctrl+C** copies it. |
+| **Ctrl+V** | Paste an image or text from the clipboard. |
+| **Ctrl+G** | Open the draft in `$VISUAL` or `$EDITOR`. |
+| **Ctrl+C** | Copy a selection, clear a draft, stop a reply, or press twice to exit. |
+
+Pastes over five lines or 400 characters become a label such as
+`[paste 1 · 40 lines]`, which moves and deletes as one character and is sent in full.
+In the transcript, drag, double-click a word, or triple-click a line to copy it.
+Copied code leaves out the frame drawn around it.
+
+Earlier prompts are kept in `~/.local/state/localmind/prompt-history.jsonl`, readable
+only by you, with recognized secrets redacted. Delete the file to forget them.
+
+### How JARVIS looks things up
+
+Name a checkout in your home directory in a question, such as “tell me about dmon”,
+and JARVIS reads it first. In a project, it searches the files for the names in your
+question, prefers definitions, and gives the model the matching passages. This uses
+`rg` and no model call. Ignored, private and credential files are left out.
+
 In the full-screen interface, press **F1** for help, **F2** to cycle modes,
 or **Esc** to stop displaying a streamed reply. Use **F5** or `/history` to
 browse saved conversations. `/history QUERY` filters by title or ID.

@@ -67,7 +67,7 @@ def stream_coding_turn(
     for step in range(tool_rounds + 1):
         tool_calls: list[dict[str, Any]] = []
         text_parts: list[str] = []
-        done = False
+        done = streaming = False
         # Leave the final request for synthesis, even if the model wants more reads.
         active_tools = schemas if step < tool_rounds else None
         for line in runtime_manager.chat_stream(
@@ -85,6 +85,13 @@ def stream_coding_turn(
                 yield {"event": "thought", "text": thought}
             if current.get("content"):
                 text_parts.append(current["content"])
+                # Small models sometimes write a tool call as JSON text. Anything
+                # else is the answer, so show it as it arrives.
+                if streaming:
+                    yield {"event": "token", "text": current["content"]}
+                elif (opening := "".join(text_parts).lstrip()) and not opening.startswith(("{", "[", "`")):
+                    streaming = True
+                    yield {"event": "token", "text": opening}
             tool_calls.extend(current.get("tool_calls") or [])
             if event.get("done"):
                 done = True
@@ -94,7 +101,7 @@ def stream_coding_turn(
         if not done:
             raise RuntimeError("Ollama disconnected during the workspace turn.")
         raw_text = "".join(text_parts)
-        if not tool_calls and raw_text:
+        if not tool_calls and raw_text and not streaming:
             fallback_calls = _extract_text_tool_calls(raw_text)
             if fallback_calls:
                 tool_calls = fallback_calls
@@ -103,12 +110,15 @@ def stream_coding_turn(
         if not tool_calls:
             if not raw_text.strip():
                 raise RuntimeError("The model returned neither an answer nor a workspace tool call.")
-            yield {"event": "token", "text": raw_text}
+            if not streaming:
+                yield {"event": "token", "text": raw_text}
             yield {"event": "usage", **usage}
             return
         if not active_tools:
             raise RuntimeError("The workspace read limit was reached before the model answered.")
 
+        if streaming:
+            yield {"event": "token", "text": "\n\n"}
         tool_calls = tool_calls[:3]
         messages.append({"role": "assistant", "content": raw_text,
                          "tool_calls": tool_calls})

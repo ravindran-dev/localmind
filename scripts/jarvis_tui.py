@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bisect
 import html
 import json
 import os
@@ -32,7 +33,6 @@ from prompt_toolkit.cursor_shapes import CursorShape, SimpleCursorShapeConfig
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import FormattedText, fragment_list_to_text, split_lines
-from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import (
@@ -57,8 +57,8 @@ from backend.dmon_theme import read_appearance
 from backend.jarvis import calculator as local_calculator
 from backend.jarvis.agent_intent import wants_agent
 from backend.jarvis.image_prompt import requested_prompt
-from backend.jarvis.paths import standalone_path
-from scripts import jarvis_agent, jarvis_palette, jarvis_voice, jarvis_workflows
+from backend.jarvis.paths import standalone_path, workspace_enabled
+from scripts import jarvis_agent, jarvis_composer, jarvis_palette, jarvis_voice, jarvis_workflows
 from scripts.jarvis_palette import EFFORT_LEVELS, MODES, PaletteItem
 
 if TYPE_CHECKING:
@@ -68,6 +68,12 @@ if TYPE_CHECKING:
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# These only touch the screen or clipboard, so they need not wait for a reply.
+IMMEDIATE_COMMANDS = {"/exit", "/quit", "/copy", "/copy code", "/copy conversation", "/copy selection",
+                      "/mouse", "/sidebar"}
+MULTI_CLICK_SECONDS = 0.4
+CONFIRM_SECONDS = 2.0
+FILE_LIST_SECONDS = 20.0
 @dataclass(frozen=True)
 class ClipboardImage:
     name: str
@@ -118,20 +124,14 @@ async def clipboard_image() -> ClipboardImage:
     raise ValueError("Copy an image to the clipboard first, or use /image PATH.")
 
 
-def register_extended_keys() -> None:
-    """Decode Shift+Enter and disambiguated control keys in prompt_toolkit."""
-    keys = {
-        "\x1b[13;2u": Keys.ControlJ,
-        "\x1b[57414;2u": Keys.ControlJ,
-        "\x1b[27;2;13~": Keys.ControlJ,
-        "\x1b[13u": Keys.ControlM,
-        "\x1b[57414u": Keys.ControlM,
-        "\x1b[27u": Keys.Escape,
-    }
-    keys.update({f"\x1b[{ord(letter)};5u": Keys(f"c-{letter}")
-                 for letter in "abcdefghijklmnopqrstuvwxyz"})
-    for sequence, key in keys.items():
-        ANSI_SEQUENCES.setdefault(sequence, key)
+async def clipboard_text() -> str:
+    if os.environ.get("WAYLAND_DISPLAY") and (tool := shutil.which("wl-paste")):
+        argv = [tool, "--no-newline", "--type", "text"]
+    elif os.environ.get("DISPLAY") and (tool := shutil.which("xclip")):
+        argv = [tool, "-selection", "clipboard", "-out"]
+    else:
+        return ""
+    return (await read_clipboard_selection(argv, 1024 * 1024)).decode("utf-8", errors="replace")
 
 
 class JarvisTerminalOutput(Vt100_Output):
@@ -253,17 +253,23 @@ class ComposerControl(BufferControl):
             return NotImplemented
         row, start, end = self._visual_rows[event.position.y]
         logical = Point(x=min(end, start + event.position.x), y=row)
-        return super().mouse_handler(MouseEvent(logical, event.event_type, event.button, event.modifiers))
+        result = super().mouse_handler(MouseEvent(logical, event.event_type, event.button, event.modifiers))
+        if self.buffer.selection_state:
+            # Typing then replaces the selection and arrow keys leave it, as in other editors.
+            self.buffer.selection_state.enter_shift_mode()
+        return result
 
-    def move_cursor(self, delta: int) -> None:
+    def move_cursor(self, delta: int) -> bool:
+        """Move by a visual row. Return False at the first or last one."""
         if not self._width:
+            before = self.buffer.cursor_position
             (self.buffer.cursor_up if delta < 0 else self.buffer.cursor_down)()
-            return
+            return self.buffer.cursor_position != before
         content = self.create_content(self._width, 1)
         cursor = content.cursor_position
         target = cursor.y + delta
         if not 0 <= target < content.line_count:
-            return
+            return False
         preferred = self.buffer.preferred_column
         if preferred is None:
             preferred = get_cwidth(fragment_list_to_text(content[cursor.y])[:cursor.x])
@@ -282,6 +288,7 @@ class ComposerControl(BufferControl):
         source = self._last_get_processed_line(row).display_to_source(displayed)
         self.buffer.cursor_position = self.buffer.document.translate_row_col_to_index(row, source)
         self.buffer.preferred_column = preferred
+        return True
 
 
 def rounded_panel(body, style: str, *, title=None, width=None):
@@ -302,8 +309,9 @@ def rounded_panel(body, style: str, *, title=None, width=None):
 
 
 class TranscriptControl(UIControl):
-    def __init__(self, render, cursor, handle_mouse) -> None:
+    def __init__(self, render, cursor, handle_mouse, prepared=lambda fragments: None) -> None:
         self.render = render
+        self.prepared = prepared
         self.cursor = cursor
         self.handle_mouse = handle_mouse
         self.reset()
@@ -316,12 +324,20 @@ class TranscriptControl(UIControl):
         fragments = self.render()
         if fragments is not self.fragments:
             self.fragments = fragments
-            self.lines = list(split_lines(fragments))
+            self.lines = self.prepared(fragments) or list(split_lines(fragments))
         return UIContent(get_line=self.lines.__getitem__, line_count=len(self.lines),
                          cursor_position=self.cursor(), show_cursor=False)
 
     def mouse_handler(self, mouse_event: MouseEvent):
         return self.handle_mouse(mouse_event)
+
+
+@dataclass(frozen=True)
+class RenderedMessage:
+    fragments: list[tuple[str, str]]
+    lines: list[list[tuple[str, str]]]
+    text: str
+    line_ends: list[int]
 
 
 class JarvisTUI:
@@ -335,6 +351,15 @@ class JarvisTUI:
     }
 
     def __init__(self, cli: Any, *, fresh: bool = False, voice: bool = False) -> None:
+        self._busy = False
+        self._busy_since = 0.0
+        self.queued: list[tuple[str, bool]] = []
+        self.history = jarvis_composer.PromptHistory(jarvis_workflows.state_root() / "prompt-history.jsonl")
+        self.pastes = jarvis_composer.PasteStore()
+        self._search_draft: tuple[str, int] | None = None
+        self._composer_cursor = 0
+        self._confirm_key = ("", 0.0)
+        self._file_lists: dict[str, tuple[float, list[str]]] = {}
         self.talk_process: asyncio.subprocess.Process | None = None
         self.talk_task: asyncio.Task | None = None
         self.talk_phase = ""
@@ -390,10 +415,12 @@ class JarvisTUI:
         self._selection_tip: Point | None = None
         self._dragging = False
         self._selection_width = 0
-        self.pastes: list[tuple[str, str]] = []
         self.agents: list[dict[str, Any]] = []
         self.tools: list[dict[str, Any]] = []
-        self._render_cache: dict[tuple[int, str, int], list[tuple[str, str]]] = {}
+        self._render_cache: dict[tuple, RenderedMessage] = {}
+        self._transcript_lines: list[list[tuple[str, str]]] = []
+        self._transcript_margin = 0
+        self._clicks = (0.0, Point(0, 0), 0)
         self._transcript_key: tuple | None = None
         self._transcript_frame = FormattedText()
         self._palette_group: str | None = None
@@ -404,9 +431,10 @@ class JarvisTUI:
         self._palette_index = 0
         self._palette_offset = 0
         self._palette_dismissed = False
-        register_extended_keys()
+        jarvis_composer.register_keys()
 
-        self.buffer = Buffer(multiline=True, on_text_changed=self._composer_changed)
+        self.buffer = Buffer(multiline=True, on_text_changed=self._composer_changed,
+                             on_cursor_position_changed=self._keep_cursor_off_labels)
 
         def editor(placeholder: str):
             return Window(ComposerControl(self.buffer, placeholder), height=Dimension(min=1, max=7),
@@ -421,6 +449,9 @@ class JarvisTUI:
                 "picker", title=self._palette_title, width=lambda: Dimension.exact(self._palette_width()),
             )
             body = HSplit([
+                ConditionalContainer(Window(FormattedTextControl(self._queue_lines),
+                                            height=lambda: min(3, len(self.queued)), wrap_lines=False),
+                                     filter=Condition(lambda: bool(self.queued))),
                 ConditionalContainer(Window(FormattedTextControl(self._attachment_line), height=1),
                                      filter=Condition(lambda: bool(self.attachments))),
                 input_window,
@@ -461,7 +492,8 @@ class JarvisTUI:
             Window(height=Dimension(weight=3)),
         ], style="class:app")
         self.transcript = Window(
-            TranscriptControl(self._transcript, self._transcript_cursor, self._transcript_mouse),
+            TranscriptControl(self._transcript, self._transcript_cursor, self._transcript_mouse,
+                              lambda fragments: self._transcript_lines if fragments is self._transcript_frame else None),
             height=Dimension(weight=1), wrap_lines=False, style="class:transcript",
         )
         self.sidebar = Window(FormattedTextControl(self._sidebar),
@@ -494,11 +526,14 @@ class JarvisTUI:
 
         @keys.add("escape", eager=True)
         def stop_or_dismiss(event) -> None:
-            if self._palette_visible():
+            if self._search_draft is not None:
+                self._end_search()
+            elif self._palette_visible():
                 self._palette_dismissed = True
             elif self._has_pending_action():
                 self._cancel_action()
             elif self.chat_task and not self.chat_task.done():
+                self._edit_queued(everything=True)
                 self.chat_task.cancel()
                 self._cancel_voice()
             elif self._cancel_voice():
@@ -508,12 +543,17 @@ class JarvisTUI:
             elif self._selection_start is not None:
                 self._clear_selection()
                 self.app.invalidate()
+            elif self.buffer.selection_state:
+                self.buffer.exit_selection()
+            elif self.buffer.text and self._pressed_twice("Esc", "clear the draft"):
+                self._clear_draft()
 
         @keys.add("f1", eager=True)
         def help_panel(event) -> None:
             self._show_help()
 
         @keys.add("f2", eager=True)
+        @keys.add("s-tab", filter=~palette_visible, eager=True)
         def cycle_mode(event) -> None:
             self.mode = MODES[(MODES.index(self.mode) + 1) % len(MODES)]
             event.app.invalidate()
@@ -524,7 +564,7 @@ class JarvisTUI:
 
         @keys.add("f4", eager=True)
         def copy_reply_or_selection(event) -> None:
-            if text := self._selected_text():
+            if text := self._composer_selection() or self._selected_text():
                 self._copy_text(text, empty="")
             else:
                 self._copy_last_response()
@@ -573,19 +613,15 @@ class JarvisTUI:
                 self._selection_end = self._transcript_offset(self._selection_tip)
             self.app.invalidate()
 
-        can_scroll_up = Condition(
-            lambda: bool(self.messages) and self.buffer.document.cursor_position_row == 0
-        )
-        can_scroll_down = Condition(
-            lambda: bool(self.messages) and self.buffer.document.cursor_position_row >= self.buffer.document.line_count - 1
-        )
+        # With mouse handling off, the wheel arrives as arrow keys and should scroll.
+        wheel_arrows = Condition(lambda: bool(self.messages) and not self.buffer.text and not self.mouse_support)
 
-        @keys.add("up", filter=can_scroll_up & Condition(lambda: not self.buffer.text), eager=True)
-        def wheel_or_arrow_up(event) -> None:
+        @keys.add("up", filter=wheel_arrows & ~palette_visible, eager=True)
+        def wheel_up(event) -> None:
             scroll_transcript(-3)
 
-        @keys.add("down", filter=can_scroll_down & Condition(lambda: not self.buffer.text), eager=True)
-        def wheel_or_arrow_down(event) -> None:
+        @keys.add("down", filter=wheel_arrows & ~palette_visible, eager=True)
+        def wheel_down(event) -> None:
             scroll_transcript(3)
 
         @keys.add("pageup", filter=~palette_visible, eager=True)
@@ -610,13 +646,17 @@ class JarvisTUI:
 
         @keys.add("enter", eager=True)
         def submit(event) -> None:
-            if self._palette_visible():
+            # An unmatched @word is ordinary text, so it must not block sending.
+            if self._palette_visible() and (self._palette_items or self._palette_group != "files"):
                 if self._palette_items:
                     self._pick_palette(self._palette_index)
                 return
+            if self._search_draft is not None:
+                self._end_search()
+                return
             self._submit()
 
-        @keys.add("tab", filter=Condition(lambda: self.buffer.text.startswith("/")), eager=True)
+        @keys.add("tab", filter=palette_visible | Condition(lambda: self.buffer.text.startswith("/")), eager=True)
         def complete_command(event) -> None:
             if self._palette_dismissed:
                 self._palette_group = None
@@ -633,14 +673,99 @@ class JarvisTUI:
         def next_option(event) -> None:
             self._move_palette(1)
 
-        has_draft = Condition(lambda: bool(self.buffer.text)) & ~palette_visible
-
-        @keys.add("up", filter=has_draft, eager=True)
-        @keys.add("down", filter=has_draft, eager=True)
-        def move_draft_cursor(event) -> None:
+        @keys.add("up", filter=~palette_visible & ~wheel_arrows, eager=True)
+        def move_up_or_recall(event) -> None:
+            self.buffer.exit_selection()
             control = event.app.layout.current_control
-            if isinstance(control, ComposerControl):
-                control.move_cursor(-1 if event.key_sequence[-1].key == Keys.Up else 1)
+            if self.buffer.text and isinstance(control, ComposerControl) and control.move_cursor(-1):
+                return
+            if self.queued and not self.buffer.text:
+                self._edit_queued()
+            else:
+                self._recall(self.history.older(self._draft_text()))
+
+        @keys.add("down", filter=~palette_visible & ~wheel_arrows, eager=True)
+        def move_down_or_recall(event) -> None:
+            self.buffer.exit_selection()
+            control = event.app.layout.current_control
+            if not (self.buffer.text and isinstance(control, ComposerControl) and control.move_cursor(1)):
+                self._recall(self.history.newer())
+
+        @keys.add("c-p", eager=True)
+        def previous_prompt(event) -> None:
+            if self._palette_visible():
+                self._move_palette(-1)
+            else:
+                self._recall(self.history.older(self._draft_text()))
+
+        @keys.add("c-n", eager=True)
+        def next_prompt(event) -> None:
+            if self._palette_visible():
+                self._move_palette(1)
+            else:
+                self._recall(self.history.newer())
+
+        @keys.add("c-r", eager=True)
+        def search_prompts(event) -> None:
+            if self._search_draft is not None:
+                self._move_palette(1)
+            elif self.voice_stop is None and not self.voice_draft and not self.pending_approval:
+                self._search_draft = (self.buffer.text, self.buffer.cursor_position)
+                self.buffer.text = ""
+                self._composer_changed(self.buffer)
+
+        def delete_back(start: int) -> None:
+            cursor = self.buffer.cursor_position
+            start, _ = self.pastes.around(self.buffer.text, start, cursor)
+            if start < cursor:
+                self.app.clipboard.set_text(self.buffer.delete_before_cursor(cursor - start))
+
+        no_selection = Condition(lambda: self.buffer.selection_state is None)
+
+        @keys.add("c-w", filter=no_selection, eager=True)
+        def delete_big_word(event) -> None:
+            before = self.buffer.document.text_before_cursor
+            delete_back(len(re.sub(r"\S*\s*\Z", "", before)))
+
+        @keys.add(jarvis_composer.DELETE_WORD_BACK, filter=no_selection, eager=True)
+        def delete_word(event) -> None:
+            delete_back(jarvis_composer.word_start(self.buffer.text, self.buffer.cursor_position))
+
+        @keys.add(jarvis_composer.DELETE_WORD_FORWARD, filter=no_selection, eager=True)
+        def delete_next_word(event) -> None:
+            cursor = self.buffer.cursor_position
+            _, end = self.pastes.around(self.buffer.text, cursor,
+                                        jarvis_composer.word_end(self.buffer.text, cursor))
+            self.buffer.delete(end - cursor)
+
+        @keys.add("c-h", filter=no_selection, eager=True)
+        def backspace(event) -> None:
+            cursor = self.buffer.cursor_position
+            start, _ = self.pastes.around(self.buffer.text, max(0, cursor - 1), cursor)
+            self.buffer.delete_before_cursor(cursor - start)
+
+        @keys.add("delete", filter=no_selection, eager=True)
+        def delete_forward(event) -> None:
+            cursor = self.buffer.cursor_position
+            _, end = self.pastes.around(self.buffer.text, cursor, cursor + 1)
+            self.buffer.delete(end - cursor)
+
+        @keys.add("c-z", eager=True, save_before=lambda event: False)
+        @keys.add("c-_", eager=True, save_before=lambda event: False)
+        def undo(event) -> None:
+            self.buffer.undo()
+
+        @keys.add(jarvis_composer.REDO, eager=True, save_before=lambda event: False)
+        def redo(event) -> None:
+            self.buffer.redo()
+
+        @keys.add("c-v", eager=True)
+        def paste_clipboard(event) -> None:
+            self._paste_clipboard()
+
+        @keys.add("c-g", eager=True)
+        def external_editor(event) -> None:
+            self._open_editor()
 
         @keys.add("pageup", filter=palette_visible, eager=True)
         def previous_options(event) -> None:
@@ -656,36 +781,30 @@ class JarvisTUI:
 
         @keys.add(Keys.BracketedPaste, eager=True)
         def paste(event) -> None:
-            content = event.data.replace("\r\n", "\n").replace("\r", "\n")
-            if content:
-                if "\n" not in content.strip("\n") and len(content) <= 200:
-                    self.buffer.insert_text(content.rstrip("\n"))
-                else:
-                    label = f"[paste {len(self.pastes) + 1} · {len(content)} chars]"
-                    self.pastes.append((label, content))
-                    self.buffer.insert_text(label)
+            self._insert_paste(event.data)
 
         @keys.add("c-c", eager=True)
         def cancel(event) -> None:
-            if self.buffer.text:
-                self.buffer.reset()
-                self._composer_changed(self.buffer)
-                self.voice_draft = False
-                self.pastes.clear()
-                self.status = "Draft cleared"
-                event.app.invalidate()
+            if self._search_draft is not None:
+                self._end_search()
+            elif text := self._composer_selection():
+                self._copy_text(text, empty="")
+                self.buffer.exit_selection()
+            elif self.buffer.text:
+                self._clear_draft()
             elif self._cancel_voice():
                 return
-            elif self.chat_task and not self.chat_task.done():
-                self.chat_task.cancel()
-            elif self._has_pending_action():
+            elif (self.chat_task and not self.chat_task.done()) or self._has_pending_action():
                 stop_or_dismiss(event)
-            else:
+            elif self._pressed_twice("Ctrl+C", "exit"):
                 event.app.exit()
 
         @keys.add("c-d", eager=True)
         def exit_app(event) -> None:
-            event.app.exit()
+            if self.buffer.text:
+                delete_forward(event)
+            else:
+                event.app.exit()
 
         output = JarvisTerminalOutput.from_pty(sys.stdout, term=os.environ.get("TERM")) if sys.stdout.isatty() else None
         colors, reduced_motion = read_appearance()
@@ -704,6 +823,7 @@ class JarvisTUI:
                 "home.logo": f"{colors['accent']} bold",
                 "home.logo.block": f"{colors['accent']} bold",
                 "home.mark": f"{colors['accent']} bold",
+                "composer.queued": f"bg:{colors['surface']} {colors['fg2']} italic",
                 "composer.attachment": f"bg:{colors['surface']} {colors['info']}",
                 "message.meta": colors["fg2"],
                 "message.selection": f"bg:{colors['elevated']} {colors['fg']}",
@@ -761,6 +881,233 @@ class JarvisTUI:
             terminal_size_polling_interval=0.35, erase_when_done=False,
             cursor=SimpleCursorShapeConfig(cursor),
         )
+        # Older terminals send a bare Esc byte. Half a second felt like a missed key.
+        self.app.ttimeoutlen = 0.05
+
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
+    @busy.setter
+    def busy(self, value: bool) -> None:
+        started = value and not self._busy
+        self._busy = value
+        if started:
+            self._busy_since = time.monotonic()
+            if self.app.is_running:
+                self.app.create_background_task(self._show_elapsed())
+        elif not value:
+            self._send_next()
+
+    async def _show_elapsed(self) -> None:
+        since = self._busy_since
+        while self._busy and self._busy_since == since:
+            await asyncio.sleep(1)
+            self.app.invalidate()
+
+    def _send_next(self) -> None:
+        """Send the next queued message once the current step has fully finished."""
+        def send() -> None:
+            if (self.queued and not self.busy and not self._has_pending_action()
+                    and not self.pending_approval and self.app.is_running):
+                self._dispatch(*self.queued.pop(0))
+                # A command such as /mode finishes at once and frees the next one.
+                self._send_next()
+
+        if self.queued and self.app.is_running and self.app.loop:
+            self.app.loop.call_soon(send)
+
+    def _edit_queued(self, *, everything: bool = False) -> None:
+        """Move queued messages back into the composer."""
+        if not self.queued:
+            return
+        taken = self.queued[:] if everything else self.queued[-1:]
+        del self.queued[-len(taken):]
+        parts = [text for text, _ in taken]
+        if self.buffer.text.strip():
+            parts.append(self.buffer.text)
+        self._fill_composer("\n\n".join(parts))
+        self._palette_dismissed = True
+
+    def _queue_lines(self):
+        width = max(12, self._palette_width() - 6)
+        lines = []
+        for index, (text, _) in enumerate(self.queued[:3]):
+            label = "Next   " if index == 0 else "Then   "
+            more = f" (+{len(self.queued) - 3} more)" if index == 2 and len(self.queued) > 3 else ""
+            text = " ".join(TERMINAL_CONTROLS.sub("", text).split())
+            lines.append(clip_cells(label + text, width - len(more)) + more)
+        return FormattedText([("class:composer.queued", "\n".join(lines))])
+
+    def _pressed_twice(self, key: str, action: str) -> bool:
+        now = time.monotonic()
+        last, at = self._confirm_key
+        if last == key and now - at <= CONFIRM_SECONDS:
+            self._confirm_key = ("", 0.0)
+            return True
+        self._confirm_key = (key, now)
+        self.status = f"Press {key} again to {action}"
+
+        def forget() -> None:
+            if self._confirm_key == (key, now):
+                self._confirm_key = ("", 0.0)
+                self.status = "Ready"
+                self.app.invalidate()
+
+        if self.app.loop:
+            self.app.loop.call_later(CONFIRM_SECONDS, forget)
+        self.app.invalidate()
+        return False
+
+    def _draft_text(self) -> str:
+        return self.pastes.expand(self.buffer.text)
+
+    def _composer_selection(self) -> str:
+        if self.buffer.selection_state is None:
+            return ""
+        _, selected = self.buffer.document.cut_selection()
+        return self.pastes.expand(selected.text)
+
+    def _clear_draft(self) -> None:
+        # Up brings a cleared draft back.
+        self.history.add(self._draft_text())
+        self.buffer.reset()
+        self._composer_changed(self.buffer)
+        self.voice_draft = False
+        self.pastes.clear()
+        self.status = "Draft cleared · ↑ brings it back"
+        self.app.invalidate()
+
+    def _recall(self, text: str | None) -> None:
+        if text is None:
+            return
+        active, self.voice_draft = self.history.active, False
+        position, draft = self.history._position, self.history._draft
+        self._fill_composer(text)
+        if active:
+            self.history._position, self.history._draft = position, draft
+        # A recalled /command must not open its menu and capture the arrow keys.
+        self._palette_dismissed = True
+
+    def _keep_cursor_off_labels(self, buffer: Buffer) -> None:
+        """A paste label acts as one character, so the cursor steps over it."""
+        cursor, before = buffer.cursor_position, self._composer_cursor
+        for start, end in self.pastes.spans(buffer.text):
+            if start < cursor < end:
+                cursor = start if cursor < before else end
+                buffer.cursor_position = cursor
+                break
+        self._composer_cursor = cursor
+
+    def _insert_paste(self, data: str) -> None:
+        content = data.replace("\r\n", "\n").replace("\r", "\n")
+        content = TERMINAL_CONTROLS.sub("", content)
+        if not content:
+            return
+        if self.buffer.selection_state:
+            self.buffer.cut_selection()
+        self.buffer.insert_text(self.pastes.add(content))
+
+    def _paste_clipboard(self) -> None:
+        async def paste() -> None:
+            try:
+                try:
+                    self.attachments.append(await clipboard_image())
+                    self.status = "Image attached"
+                except (RuntimeError, ValueError):
+                    text = await clipboard_text()
+                    if text:
+                        self._insert_paste(text)
+                    else:
+                        self.status = "The clipboard is empty"
+            except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                self.status = str(exc) or "The clipboard did not respond"
+            self.app.invalidate()
+
+        if len(self.attachments) >= 2:
+            self.status = "Two images are already attached"
+            return
+        self.app.create_background_task(paste())
+
+    def _open_editor(self) -> None:
+        """Write a long prompt in the user's own editor."""
+        configured = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "")
+        command = configured or [next((name for name in ("nvim", "vim", "nano", "vi") if shutil.which(name)), "")]
+        if not shutil.which(command[0]):
+            self.status = "Set EDITOR to write prompts in your editor"
+            return
+
+        async def edit() -> None:
+            descriptor, name = tempfile.mkstemp(prefix="jarvis-prompt-", suffix=".md")
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    stream.write(self._draft_text())
+                code = await run_in_terminal(lambda: subprocess.run([*command, name]).returncode,
+                                             render_cli_done=True, in_executor=True)
+                if code == 0:
+                    self.pastes.clear()
+                    self._fill_composer(Path(name).read_text(encoding="utf-8").rstrip("\n"))
+                    self._palette_dismissed = True
+                else:
+                    self.status = f"The editor exited with status {code}. The draft is unchanged."
+            except (OSError, UnicodeError) as exc:
+                self.status = f"Couldn’t open the editor. {exc}"
+            finally:
+                Path(name).unlink(missing_ok=True)
+                self.app.invalidate()
+
+        self.app.create_background_task(edit())
+
+    def _end_search(self, picked: str | None = None) -> None:
+        if self._search_draft is None:
+            return
+        (text, cursor), self._search_draft = self._search_draft, None
+        if picked is not None:
+            text, cursor = picked, len(picked)
+        self.buffer.text = text
+        self.buffer.cursor_position = cursor
+        self._composer_changed(self.buffer)
+        self._palette_dismissed = True
+
+    def _file_source(self, query: str) -> tuple[str, str]:
+        """Return the folder to list and the prefix its files need in the prompt."""
+        if match := re.match(r"~/([^/]+)/", query):
+            if (Path.home() / match[1] / ".git").exists():
+                return str(Path.home() / match[1]), match[0]
+        if workspace_enabled(Path(self.workspace)):
+            return self.workspace, ""
+        return "", ""
+
+    def _file_items(self, query: str) -> list[PaletteItem]:
+        root, prefix = self._file_source(query)
+        if not root:
+            names = jarvis_composer.checkouts(Path.home())
+        else:
+            at, names = self._file_lists.get(root, (0.0, []))
+            if time.monotonic() - at > FILE_LIST_SECONDS and "files" not in self._palette_loads and self.app.is_running:
+                self._palette_loads.add("files")
+                self.app.create_background_task(self._load_files(root))
+        return [PaletteItem(f"@{prefix}{name}", "project" if name.endswith("/") else "", "text", label=prefix + name)
+                for name in jarvis_composer.match_files(names, query[len(prefix):])]
+
+    async def _load_files(self, root: str) -> None:
+        from backend.jarvis.lookup import project_files
+
+        names: list[str] = []
+        try:
+            names = await asyncio.to_thread(project_files, Path(root))
+        finally:
+            self._file_lists[root] = (time.monotonic(), names)
+            self._palette_loads.discard("files")
+            self._update_palette()
+            self.app.invalidate()
+
+    def _palette_query(self) -> tuple[str, str] | None:
+        if self._search_draft is not None:
+            return "prompts", self.buffer.text
+        if token := jarvis_composer.file_token(self.buffer.text, self.buffer.cursor_position):
+            return "files", token[1]
+        return jarvis_palette.query(self.buffer.text)
 
     def _center(self, container):
         return VSplit([
@@ -795,7 +1142,10 @@ class JarvisTUI:
     def _composer_changed(self, buffer: Buffer) -> None:
         self._palette_dismissed = False
         self._palette_index = self._palette_offset = 0
-        current = jarvis_palette.query(buffer.text)
+        self.history.stop()
+        if buffer.text and self.status.startswith("Draft cleared"):
+            self.status = "Ready"
+        current = self._palette_query()
         previous = self._palette_group
         self._palette_group = current[0] if current else None
         group = self._palette_group
@@ -807,11 +1157,16 @@ class JarvisTUI:
         self._update_palette()
 
     def _update_palette(self) -> None:
-        current = jarvis_palette.query(self.buffer.text)
+        current = self._palette_query()
         if not current:
             self._palette_items = []
             return
         group, search = current
+        if group in {"prompts", "files"}:
+            self._palette_items = (self._file_items(search) if group == "files" else
+                                   [PaletteItem(text, "", "text") for text in self.history.search(search)])
+            self._move_palette(0)
+            return
         if group:
             items = [*jarvis_palette.OPTIONS.get(group, ()), *self._palette_catalogs.get(group, ())]
         else:
@@ -851,8 +1206,10 @@ class JarvisTUI:
             self.app.invalidate()
 
     def _palette_visible(self) -> bool:
-        return (bool(self.buffer.text) and self._palette_group is not None and not self._palette_dismissed
-                and not self.busy and not self.voice_draft and self.voice_stop is None
+        return ((bool(self.buffer.text) or self._search_draft is not None)
+                and self._palette_group is not None and not self._palette_dismissed
+                and (self._palette_group != "files" or bool(self._palette_items) or "files" in self._palette_loads)
+                and not self.pending_approval and not self.voice_draft and self.voice_stop is None
                 and not self._has_pending_action()
                 and self.app.output.get_size().rows >= (9 if self.messages else 14))
 
@@ -871,7 +1228,8 @@ class JarvisTUI:
         return min(self._palette_capacity(), max(1, len(self._palette_items))) + 1
 
     def _palette_title(self) -> str:
-        title = jarvis_palette.GROUPS.get(self._palette_group or "", "Commands")
+        title = {**jarvis_palette.GROUPS, "prompts": "Search your prompts", "files": "Files"}.get(
+            self._palette_group or "", "Commands")
         if self._palette_items:
             return f"{title} · {self._palette_index + 1}/{len(self._palette_items)}"
         return title
@@ -890,6 +1248,16 @@ class JarvisTUI:
         if not self._palette_visible() or self.voice_stop is not None or index >= len(self._palette_items):
             return
         item = self._palette_items[index]
+        if self._palette_group == "prompts":
+            self._end_search(item.command)
+            return
+        if self._palette_group == "files":
+            token = jarvis_composer.file_token(self.buffer.text, self.buffer.cursor_position)
+            if token:
+                self.buffer.delete_before_cursor(self.buffer.cursor_position - token[0])
+                # A project stays open for its files. A file is complete.
+                self.buffer.insert_text(item.command + ("" if item.command.endswith("/") else " "))
+            return
         suffix = " " if item.action in {"group", "insert"} else ""
         self._fill_composer(item.command + suffix)
         if item.action == "group":
@@ -941,7 +1309,8 @@ class JarvisTUI:
                      "Local options unavailable. Reopen the picker to retry." if self._palette_group in self._palette_errors else
                      "No matches")
             fragments.append(("class:picker.detail", clip_cells(empty, width) + "\n"))
-        hint = "↑↓ Move · Enter Pick · Tab Insert · Esc Close" if width >= 46 else "↑↓ · Enter pick · Esc close"
+        hint = "Type to search · Enter Use · Ctrl+R Older · Esc Back" if self._palette_group == "prompts" and width >= 54 else (
+            "↑↓ Move · Enter Pick · Tab Insert · Esc Close") if width >= 46 else "↑↓ · Enter pick · Esc close"
         fragments.append(("class:picker.hint", clip_cells(hint, width)))
         return FormattedText(fragments)
 
@@ -958,10 +1327,16 @@ class JarvisTUI:
                     "thinking": "Thinking · Keep talking or Esc stop", "held": "Paused · Say “go on”",
                     "asleep": "Say “Jarvis” to talk", "group": "Group · Say “Jarvis” to ask"}.get(
                         self.talk_phase, "Listening · Just talk") + " · F7 mic off"
+        elif self._search_draft is not None:
+            hint = "Searching earlier prompts · Esc back"
+        elif self.busy:
+            hint = "Enter queue" + (" · ↑ edit queued" if self.queued and not self.buffer.text else "") + " · Esc stop"
         else:
             hint = "Enter send · Shift+Enter newline"
             if cols >= 70:
                 hint += " · F7 talk"
+            if cols >= 100 and self.messages:
+                hint += " · ↑ history · Ctrl+R search · @ file"
         return FormattedText([("class:composer.hint", hint)])
 
     def _show_large_logo(self) -> bool:
@@ -973,13 +1348,15 @@ class JarvisTUI:
         return FormattedText([("class:home.logo.block", "\n".join(lines))])
 
     def _home_details(self):
-        text = "F1 Help     F2 Mode     F5 History" if self.app.output.get_size().columns >= 40 else "F1 Help  ·  F5 History"
+        text = "F1 Help     ↑ Earlier prompts     Ctrl+R Search     @ File     F5 History" if self.app.output.get_size().columns >= 76 else "F1 Help     F2 Mode     F5 History" if self.app.output.get_size().columns >= 40 else "F1 Help  ·  F5 History"
         return FormattedText([("class:home.detail", text)])
 
     def _footer(self):
         cols = max(12, self.app.output.get_size().columns)
         folder = Path(self.workspace).name or self.workspace
         state = self.status if self.busy or self.status != "Ready" else (self.last_usage or "Ready")
+        if self.busy and (elapsed := int(time.monotonic() - self._busy_since)) > 0:
+            state += f" · {elapsed}s"
         left = f" {folder}  /  {self.mode.title()} "
         right = f" {state} "
         if cols >= 92:
@@ -1012,37 +1389,55 @@ class JarvisTUI:
         return self._transcript_frame
 
     def _rebuild_transcript(self, messages: list[dict[str, str]], width: int, margin: str) -> None:
-        result: list[tuple[str, str]] = []
+        """Join rendered messages, drawing only the ones that changed since the last frame."""
         cache = {}
+        frame, lines, texts, offsets = FormattedText(), [], [], [0]
+        position = 0
         for index, message in enumerate(messages):
-            if index:
-                result.append(("", "\n"))
-            role = message.get("role")
-            if role == "user":
-                result.append(("class:message.user", "You\n"))
-            elif role == "error":
-                result.append(("class:message.error", "JARVIS · Needs attention\n"))
-            elif role == "tool":
-                result.append(("class:message.tool", "Activity\n"))
-            else:
-                result.append(("class:message.assistant", "JARVIS"))
-                details = f"  ·  {message.get('model', self.model)}"
-                if message.get("usage"):
-                    details += f"  ·  {message['usage']}"
-                if message.get("elapsed"):
-                    details += f"  ·  {message['elapsed']}"
-                result.append(("class:message.meta", next(wrap_cells(details, width - 6)) + "\n"))
-            body = str(message.get("text", ""))
-            if message.get("activity"):
-                result.extend(self._wrap_prose([("class:message.meta", message["activity"])], width, ""))
-            key = (index, body, width)
-            rendered = self._render_cache.get(key)
-            if rendered is None:
-                rendered = self._render_message_body(body, width)
-            cache[key] = rendered
-            result.extend(rendered)
+            model = message.get("model", self.model) if message.get("role") not in {"user", "error", "tool"} else ""
+            key = (index > 0, message.get("role"), model, message.get("usage"), message.get("elapsed"),
+                   message.get("activity"), str(message.get("text", "")), width, margin)
+            block = self._render_cache.get(key) or cache.get(key) or self._render_message(message, width, margin, index > 0)
+            cache[key] = block
+            frame.extend(block.fragments)
+            lines.extend(block.lines)
+            texts.append(block.text)
+            offsets.extend([position + end for end in block.line_ends])
+            position += len(block.text)
         self._render_cache = cache
-        indented = FormattedText()
+        if self._selection_width != width:
+            self._clear_selection()
+            self._selection_width = width
+        self._transcript_frame = frame
+        self._transcript_lines = [*lines, []]
+        self._transcript_text = "".join(texts)
+        self._transcript_offsets = offsets
+        self._transcript_margin = len(margin)
+        self._rendered_line_count = len(offsets) - 1
+
+    def _render_message(self, message: dict[str, str], width: int, margin: str, separated: bool) -> RenderedMessage:
+        result: list[tuple[str, str]] = [("", "\n")] if separated else []
+        role = message.get("role")
+        if role == "user":
+            result.append(("class:message.user", "You\n"))
+        elif role == "error":
+            result.append(("class:message.error", "JARVIS · Needs attention\n"))
+        elif role == "tool":
+            result.append(("class:message.tool", "Activity\n"))
+        else:
+            result.append(("class:message.assistant", "JARVIS"))
+            details = f"  ·  {message.get('model', self.model)}"
+            if message.get("usage"):
+                details += f"  ·  {message['usage']}"
+            if message.get("elapsed"):
+                details += f"  ·  {message['elapsed']}"
+            result.append(("class:message.meta", next(wrap_cells(details, width - 6)) + "\n"))
+        if message.get("activity"):
+            result.extend(self._wrap_prose([("class:message.meta", message["activity"])], width, ""))
+        result.extend(self._render_message_body(str(message.get("text", "")), width))
+        if not result[-1][1].endswith("\n"):
+            result.append(("", "\n"))
+        indented = []
         line_start = True
         for style, text in result:
             for piece in text.splitlines(keepends=True):
@@ -1050,13 +1445,9 @@ class JarvisTUI:
                     indented.append(("", margin))
                 indented.append((style, piece))
                 line_start = piece.endswith("\n")
-        if self._selection_width != width:
-            self._clear_selection()
-            self._selection_width = width
-        self._transcript_frame = indented
-        self._transcript_text = "".join(text for _, text in indented)
-        self._transcript_offsets = [0, *(match.end() for match in re.finditer("\n", self._transcript_text))]
-        self._rendered_line_count = len(self._transcript_offsets) - 1
+        text = "".join(piece for _, piece in indented)
+        return RenderedMessage(indented, list(split_lines(indented))[:-1], text,
+                               [match.end() for match in re.finditer("\n", text)])
 
     def _render_message_body(self, body: str, width: int) -> list[tuple[str, str]]:
         body = TERMINAL_CONTROLS.sub("", body.replace("\r\n", "\n").replace("\r", "\n"))
@@ -1262,8 +1653,21 @@ class JarvisTUI:
             self._follow_transcript = False
             self._selection_start = self._selection_end = self._transcript_offset(event.position)
             self._selection_tip = event.position
+            now = time.monotonic()
+            at, where, count = self._clicks
+            near = where.y == event.position.y and abs(where.x - event.position.x) <= 1
+            count = count % 3 + 1 if near and now - at <= MULTI_CLICK_SECONDS else 1
+            self._clicks = (now, event.position, count)
+            if count > 1:
+                self._select_around(event.position, whole_line=count == 3)
             return None
         if self._dragging and event.event_type in {MouseEventType.MOUSE_MOVE, MouseEventType.MOUSE_UP}:
+            if self._clicks[2] > 1 and event.position == self._clicks[1]:
+                # Releasing a double or triple click keeps the word or line it chose.
+                if event.event_type == MouseEventType.MOUSE_UP:
+                    self._dragging = False
+                    self._copy_text(self._selected_text(), empty="")
+                return None
             released_outside = event.event_type == MouseEventType.MOUSE_MOVE and event.button == MouseButton.NONE
             if not released_outside:
                 self._selection_tip = event.position
@@ -1283,12 +1687,44 @@ class JarvisTUI:
             return None
         return min(start, end), min(max(start, end) + 1, len(self._transcript_text))
 
+    def _select_around(self, point: Point, *, whole_line: bool) -> None:
+        row = min(max(0, point.y), len(self._transcript_offsets) - 1)
+        start = self._transcript_offsets[row]
+        line = self._transcript_text[start:].split("\n", 1)[0]
+        if whole_line:
+            left, right = 0, len(line.rstrip())
+        else:
+            word = next((match for match in re.finditer(r"[^\s`\"'()\[\]{}<>,;│]+", line)
+                         if match.start() <= point.x < match.end()), None)
+            left, right = word.span() if word else (0, 0)
+        if right - left == 1:
+            # The selection range needs two ends, so one letter is copied through its line.
+            right = min(len(line), right + 1)
+        if right > left:
+            self._selection_start, self._selection_end = start + left, start + right - 1
+
     def _selected_text(self) -> str:
+        """Copy what was written, without the margin or the frame around code."""
         bounds = self._selection_bounds()
         if not bounds:
             return ""
-        text = self._transcript_text[slice(*bounds)]
-        return "\n".join(line.rstrip() for line in text.split("\n")).strip()
+        begin, finish = bounds
+        margin = self._transcript_margin
+        copied = []
+        first = max(0, bisect.bisect_right(self._transcript_offsets, begin) - 1)
+        for row in range(first, len(self._transcript_offsets)):
+            start = self._transcript_offsets[row]
+            if start >= finish:
+                break
+            end = self._transcript_offsets[row + 1] - 1 if row + 1 < len(self._transcript_offsets) else len(self._transcript_text)
+            line = self._transcript_text[start:end]
+            left, right = margin, len(line)
+            if line[margin:margin + 2] in {"╭─", "╰─"}:
+                continue
+            if line[margin:margin + 2] == "│ " and line.endswith(" │"):
+                left, right = margin + 2, right - 2
+            copied.append(line[max(left, begin - start):max(0, min(right, finish - start))].rstrip())
+        return "\n".join(copied).strip("\n")
 
     def _highlight_selection(self, fragments):
         bounds = self._selection_bounds()
@@ -1488,8 +1924,13 @@ class JarvisTUI:
         self._append("assistant", (
             "### Composer\n"
             "- **Enter** sends · **Shift+Enter** inserts a newline · **Ctrl+J** works in legacy terminals.\n"
-            "- **Esc** stops the current reply or cancels a pending action · **F2** cycles modes.\n"
-            "- **PgUp / PgDn** or the mouse wheel scroll. Drag to select and copy transcript text. **F4** copies the selection or the last reply.\n"
+            "- **↑/↓** walk through earlier prompts once the cursor is on the first or last row. **Ctrl+R** searches them.\n"
+            "- **@** attaches a project file by name. **!COMMAND** previews a command as your user.\n"
+            "- Keep typing while JARVIS works. **Enter** queues the message and **↑** brings it back to edit.\n"
+            "- **Ctrl+←/→** moves by word · **Ctrl+Backspace** deletes a word · **Ctrl+Z** undoes · **Ctrl+Shift+Z** redoes.\n"
+            "- **Ctrl+V** pastes text or an image · **Ctrl+G** opens the draft in your editor · **Ctrl+C** copies a selection or clears the draft.\n"
+            "- **Esc** stops the current reply or cancels a pending action · **Shift+Tab** or **F2** cycles modes.\n"
+            "- **PgUp / PgDn** or the mouse wheel scroll. Drag, double-click or triple-click to copy transcript text. **F4** copies the selection or the last reply.\n"
             "- `/copy` copies the last reply · `/copy code` copies its last code block · `/copy conversation` copies the chat.\n"
             "- Type **/** to search commands. Use **↑/↓** to move, **Enter** to pick, **Tab** to insert, and **Esc** to close.\n"
             "- **F5** or `/history` opens saved conversations. Type a title or ID to filter. Use `/new` to start fresh.\n"
@@ -2099,6 +2540,7 @@ class JarvisTUI:
         self.pending_admin = self.pending_launch = self.pending_user_command = None
         self.status = "Ready"
         self._append("tool", "Cancelled. No command ran.")
+        self._send_next()
 
     def _confirm_action(self, answer: str) -> bool:
         yes = answer in {"y", "yes", "/approve"}
@@ -2122,6 +2564,7 @@ class JarvisTUI:
             self.app.create_background_task(self._launch(launch))
         elif user is not None:
             self._execute_approved_user(user)
+        self._send_next()
         return True
 
     def _preview_suggested_command(self, explicit: str | None = None) -> None:
@@ -2251,18 +2694,17 @@ class JarvisTUI:
         if self.pending_approval:
             self._answer_approval()
             return
-        if self.busy:
+        voice_draft = self.voice_draft
+        written = self._draft_text().strip()
+        text = self.cli.normalize_multiline_input(self.pastes.expand(self.buffer.text, marked=True)).strip()
+        if self.busy and not text:
             self.status = "Working · Esc stops the reply" if self.chat_task else "Working"
             self.app.invalidate()
             return
-        text = self.buffer.text
-        voice_draft, self.voice_draft = self.voice_draft, False
+        self.voice_draft = False
         self.buffer.reset()
         self._composer_changed(self.buffer)
-        for label, content in self.pastes:
-            text = text.replace(label, "\n\n[Pasted content]\n" + content + "\n\n", 1)
         self.pastes.clear()
-        text = self.cli.normalize_multiline_input(text).strip()
         if not text:
             if self.attachments:
                 self.status = "Enter a question about the attached images"
@@ -2270,6 +2712,18 @@ class JarvisTUI:
             elif self.voice_enabled and not self._has_pending_action():
                 self._toggle_listen()
             return
+        if not (self._has_pending_action() and text.lower().rstrip(".!?") in {"y", "yes", "n", "no"}):
+            self.history.add(written)
+        if not voice_draft and text.startswith("!") and text[1:].strip():
+            text = "/run-user " + text[1:].strip()
+        if self.busy and text not in IMMEDIATE_COMMANDS:
+            self.queued.append((text, voice_draft))
+            self.app.invalidate()
+            return
+        self._dispatch(text, voice_draft)
+
+    def _dispatch(self, text: str, voice_draft: bool = False) -> None:
+        """Act on one complete message, whether just typed or taken from the queue."""
         if not voice_draft and self._confirm_action(text.lower().rstrip(".!?")):
             return
         if self._has_pending_action():

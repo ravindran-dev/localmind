@@ -13,6 +13,7 @@ from typing import Any, Callable
 from backend import imagegen
 from backend.jarvis import index as jarvis_index
 from backend.jarvis import package_actions, system
+from backend.jarvis.paths import private_path, workspace_enabled
 from backend.runtime.manager import runtime_manager
 
 
@@ -143,28 +144,6 @@ def _image_generate(args: dict[str, Any], _approved: bool, _context: dict[str, A
     return {"status": "completed", "result": result}
 
 
-_PRIVATE_NAMES = {".git", ".ssh", ".gnupg", ".aws", ".config", ".local", ".codex",
-                  ".claude", ".gemini", ".venv", "node_modules", "__pycache__"}
-
-
-def _private_path(name: str) -> bool:
-    lower = name.lower()
-    return (lower in _PRIVATE_NAMES or lower.startswith((".env", ".netrc", ".npmrc", ".pypirc"))
-            or lower.endswith((".pem", ".key", ".p12", ".pfx", ".kdbx", ".db", ".sqlite", ".sqlite3"))
-            or any(term in lower for term in ("secret", "credential", "private_key")))
-
-
-def workspace_enabled(root: Path) -> bool:
-    protected_roots = ("/boot", "/dev", "/etc", "/proc", "/run", "/sys", "/usr", "/var/lib")
-    return (
-        root.is_absolute()
-        and len(root.parts) > 2
-        and root != Path.home().resolve()
-        and not any(root.is_relative_to(parent) for parent in protected_roots)
-        and not any(part == ".." or _private_path(part) for part in root.parts[1:])
-    )
-
-
 @contextmanager
 def _workspace_entry(context: dict[str, Any], value: str, *, directory: bool = False):
     root_value = context.get("workspace_path")
@@ -178,7 +157,7 @@ def _workspace_entry(context: dict[str, Any], value: str, *, directory: bool = F
         relative = requested.relative_to(root) if requested.is_absolute() else requested
     except ValueError as exc:
         raise PermissionError("The path is outside the selected workspace.") from exc
-    if any(part == ".." or _private_path(part) for part in relative.parts):
+    if any(part == ".." or private_path(part) for part in relative.parts):
         raise PermissionError("The path is outside the workspace or contains protected data.")
 
     # Walk by directory descriptor so changing a path to a symlink mid-request
@@ -205,7 +184,7 @@ def _filesystem_list(args: dict[str, Any], _approved: bool, context: dict[str, A
         with os.scandir(fd) as entries:
             names = []
             for entry in entries:
-                if entry.is_symlink() or _private_path(entry.name):
+                if entry.is_symlink() or private_path(entry.name):
                     continue
                 names.append(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else ""))
                 if len(names) == 81:

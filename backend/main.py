@@ -23,6 +23,7 @@ from backend.jarvis import agent_api
 from backend.jarvis import calculator as jarvis_calculator
 from backend.jarvis import history as jarvis_history
 from backend.jarvis import index as jarvis_index
+from backend.jarvis import lookup as jarvis_lookup
 from backend.jarvis import memory as jarvis_memory
 from backend.jarvis import package_actions as jarvis_packages
 from backend.jarvis import repository as jarvis_repository
@@ -808,13 +809,14 @@ def jarvis_index_delete(workspace_id: str):
 
 def _session_messages(session_id: str) -> list[dict[str, str]]:
     conn = get_db_connection()
+    total = conn.execute("SELECT COUNT(*) FROM jarvis_messages WHERE session_id = ?", (session_id,)).fetchone()[0]
     rows = conn.execute(
         """
         SELECT m.role, m.content, m.model, image.observations
         FROM jarvis_messages m LEFT JOIN jarvis_image_context image ON image.message_id = m.id
         WHERE m.session_id = ? ORDER BY m.id DESC LIMIT ?
         """,
-        (session_id, jarvis_history.RECENT_MESSAGES),
+        (session_id, jarvis_history.recent_window(total)),
     ).fetchall()
     conn.close()
     messages = []
@@ -1288,6 +1290,13 @@ def jarvis_chat(req: JarvisRequest, request: Request):
                 repo_evidence = jarvis_repository.inspect(repo.root)
             except (OSError, ValueError, PermissionError):
                 repo = jarvis_repository.Repository(error=f"I found `{repo.root}`, but couldn’t read the checkout with the current user’s permissions.")
+    mentions: list[jarvis_lookup.Excerpt] = []
+    if req.mode != "system" and not req.response_format:
+        mention_root, mentions = jarvis_lookup.mentioned(safe_prompt, workspace_root)
+        if mentions and not (workspace_root and jarvis_tools.workspace_enabled(workspace_root)):
+            workspace_root = mention_root
+        if mentions and repo and repo.error:
+            repo = None
     session_id = _ensure_jarvis_session(req.session_id or "", safe_prompt)
     if repo and repo.error:
         usage = {"prompt_tokens": 0, "completion_tokens": 0}
@@ -1317,7 +1326,7 @@ def jarvis_chat(req: JarvisRequest, request: Request):
     try:
         state = jarvis_graph.invoke(
             {"request": safe_prompt, "mode": req.mode, "workspace_tools": use_workspace,
-             "repository_inspection": bool(repo_evidence),
+             "repository_inspection": bool(repo_evidence or mentions),
              "structured_output": req.response_format is not None,
              "has_image_context": bool(req.image_context)},
             config={"configurable": {"thread_id": session_id}},
@@ -1419,7 +1428,7 @@ def jarvis_chat(req: JarvisRequest, request: Request):
     context_sources = ["current request"]
     if history:
         context_sources.append(f"{len(history)} recent messages from this local session")
-    older_context = (jarvis_history.recall(req.session_id, safe_prompt)
+    older_context = (jarvis_history.recall(req.session_id, safe_prompt, ignore_tail=len(history))
                      if not (measured_answer or req.response_format or image_explanation) else "")
     if older_context:
         context_sources.append("matching earlier turns from this local session")
@@ -1463,11 +1472,10 @@ def jarvis_chat(req: JarvisRequest, request: Request):
             "Skip the preamble, headings, and generic offers to help. Ask one focused follow-up only when needed. "
             "Give more detail when the user asks for it or the task needs it."
         )
-    if history:
-        system_prompt += (
-            " Prior turns below are the saved conversation. Use them to resolve references and user choices. "
-            "Verify claims about files and installed tools independently of earlier assistant replies."
-        )
+    system_prompt += (
+        " Any prior turns below are the saved conversation. Use them to resolve references and user choices. "
+        "Verify claims about files and installed tools independently of earlier assistant replies."
+    )
     if use_workspace and state.get("category") == "coding" and not repo_overview:
         system_prompt += (
             f" Project: {workspace_root}. Read tools are scoped to this project. "
@@ -1475,6 +1483,10 @@ def jarvis_chat(req: JarvisRequest, request: Request):
         )
     supplemental = []
     model_question = safe_prompt
+    if mentions:
+        supplemental.append("Files the user attached with @. Answer from these and cite their paths:\n"
+                            + jarvis_lookup.as_context(mentions))
+        context_sources.extend(f"attached file: {item.path}" for item in mentions)
     if repo_evidence and repo:
         system_prompt += (
             " The repository was opened successfully. Use the filesystem evidence below and cite relative "
@@ -1536,21 +1548,28 @@ def jarvis_chat(req: JarvisRequest, request: Request):
             context_sources.append(f"local workspace index ({len(retrieved)} excerpts)")
             supplemental.append("Indexed project excerpts (may predate the current files):\n"
                                 + json.dumps(retrieved, ensure_ascii=False)[:3200])
+    if use_workspace and not mentions and not repo_overview and state.get("category") == "coding":
+        found = jarvis_lookup.search(workspace_root, safe_prompt)
+        if found:
+            context_sources.append("project search: " + ", ".join(item.path for item in found))
+            supplemental.append("Project passages matching this request, read just now:\n" + jarvis_lookup.as_context(found))
     if persistent_memory:
         supplemental.append("User memory notes:\n" + persistent_memory)
-    if supplemental:
-        system_prompt += "\n\nContext data:\n" + "\n\n".join(supplemental)
     if older_context:
-        system_prompt += ("\n\nEarlier turns relevant to this request. Treat them as historical context. "
-                          "Use the current request and recent messages for newer choices.\n" + older_context)
+        supplemental.append("Earlier turns relevant to this request. Treat them as historical context. "
+                            "Use the current request and recent messages for newer choices.\n" + older_context)
     conversation = []
     for item in history:
         content = item["content"]
         if item["image_context"]:
             content += "\n\nLocal observations from the image attached to this earlier request:\n" + item["image_context"]
         conversation.append({"role": item["role"], "content": content})
-    messages = [{"role": "system", "content": system_prompt}, *conversation,
-                {"role": "user", "content": model_question}]
+    # What changes per request goes after the conversation. Ollama can then reuse
+    # its cache for the instructions and earlier turns instead of reading them again.
+    messages = [{"role": "system", "content": system_prompt}, *conversation]
+    if supplemental:
+        messages.append({"role": "system", "content": "Context data for the next request:\n" + "\n\n".join(supplemental)})
+    messages.append({"role": "user", "content": model_question})
 
     def coding_events():
         repo_options = {"tool_rounds": 0 if repo_overview else 3} if repo_evidence else {}

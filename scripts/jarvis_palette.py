@@ -10,7 +10,7 @@ from typing import Literal
 class PaletteItem:
     command: str
     detail: str
-    action: Literal["run", "insert", "group"] = "run"
+    action: Literal["run", "insert", "group", "text"] = "run"
     label: str = ""
     keywords: str = ""
 

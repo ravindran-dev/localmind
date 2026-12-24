@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -210,7 +211,7 @@ def init_db():
 def log_audit_event(action: str, details: dict[str, Any]):
     conn = get_db_connection()
     cursor = conn.cursor()
-    event_id = f"aud-{int(time.time() * 1000)}"
+    event_id = f"aud-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
     cursor.execute(
         "INSERT INTO audit_logs (id, timestamp, action, details_json) VALUES (?, ?, ?, ?)",
         (event_id, time.time(), action, json.dumps(details)),

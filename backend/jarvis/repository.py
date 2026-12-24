@@ -43,7 +43,13 @@ _REFERENTIAL = re.compile(rf"\b(?:this|that|the same|our|the current)\s+{_REPO}\
 _NOUN = re.compile(rf"\b{_REPO}\b", re.I)
 _OVERVIEW = re.compile(
     rf"\b(?:insights?|overview|summari[sz]e|"
-    rf"(?:explain(?: to)?(?: me)?|what (?:is|does)) (?:this|that|the) {_REPO})\b", re.I,
+    rf"(?:explain(?: to)?(?: me)?|what (?:is|does)) (?:this|that|the) {_REPO}|"
+    rf"thoughts (?:on|about|you have)|tell me about|understand the (?:system|{_REPO}))\b", re.I,
+)
+# Questions that name a checkout without calling it a repo: "how does dmon start?"
+_ABOUT = re.compile(
+    r"^\s*(?:(?:bro|please|hey|ok|so|and)[,\s]+)*(?:(?:can|could|would) you\s+)?(?:understand|explain|describe|inspect|review|"
+    r"analy[sz]e|explore|summari[sz]e|tell me|give me|show me|what|how|why|where|which|who|does|is|are)\b", re.I,
 )
 _ACCESS_DENIAL = re.compile(
     r"\b(?:cannot|can’t|can't|do not|don’t|don't|unable to)\s+(?:directly\s+)?"
@@ -98,6 +104,21 @@ def _subject(prompt: str) -> str | None:
             if name and name.casefold() not in _STOP:
                 return name
     return None
+
+
+def _named_checkout(prompt: str, workspace: Path | None) -> Path | None:
+    """Match one checkout the user names in a question, such as "how does dmon start?"."""
+    if not _ABOUT.match(prompt) or _STORAGE.search(prompt):
+        return None
+    words = {word.rstrip(".").casefold() for word in re.findall(r"[\w][\w.-]{2,79}", prompt)} - _STOP
+    matches = set()
+    for base in {Path.home(), workspace or Path.home()}:
+        try:
+            matches.update(root for entry in base.iterdir() if entry.name.casefold() in words
+                           and (root := _repo_root(entry)))
+        except OSError:
+            continue
+    return matches.pop() if len(matches) == 1 else None
 
 
 def _paths(prompt: str) -> dict[str, re.Match[str]]:
@@ -174,13 +195,16 @@ def resolve(prompt: str, workspace: Path | None, remembered: Repository | None,
         remembered = resolve(prior_user, workspace, None)
         if remembered and remembered.error:
             return remembered
+    named = None if paths else _named_checkout(prompt, workspace)
+    if named and not (remembered and remembered.root == named):
+        return Repository(named, prompt[:1000])
     if remembered and (refers_to_repo or followup) and not _STORAGE.search(prompt):
         if remembered.root and (root := _repo_root(remembered.root)):
             return Repository(root, remembered.objective)
         return Repository(error="The repository saved in this chat is unavailable. Give me its current local path.")
     if refers_to_repo and workspace and (root := _repo_root(workspace)):
         return Repository(root, prompt[:1000])
-    return None
+    return remembered if named else None
 
 
 def recalled(session_id: str) -> Repository | None:
@@ -276,16 +300,41 @@ def inspect(root: Path) -> RepositoryEvidence:
 
 def grounded_events(events: Iterable[dict[str, Any]], evidence: RepositoryEvidence, *,
                     overview: bool = False) -> Iterator[dict[str, Any]]:
-    """Keep verified evidence available when the model cannot finish a repo turn."""
+    """Stream a repo answer, replacing a false "I can't access it" opening with real evidence.
+
+    Such denials come first, so only the opening is held back for the check.
+    """
+    opening = ""
+    checked = denied = answered = False
+
+    def release() -> Iterator[dict[str, Any]]:
+        nonlocal checked, denied
+        checked = True
+        denied = bool(_ACCESS_DENIAL.search(opening))
+        if denied or opening:
+            yield {"event": "token", "text": evidence.summary() if denied else opening}
+
     try:
         for event in events:
-            if event["event"] == "token" and _ACCESS_DENIAL.search(event["text"]):
-                event = {"event": "token", "text": evidence.summary()}
-            elif event["event"] == "token" and overview and evidence.excerpts:
-                text = event["text"].strip()
-                paths = ", ".join(f"`{path}`" for path in list(evidence.excerpts)[:8])
-                event = {**event, "text": f"{text}\n\n**Local files inspected:** {paths}."}
+            if event["event"] == "token":
+                answered = True
+                if not checked:
+                    opening += event["text"]
+                    if len(opening) >= 240:
+                        yield from release()
+                elif not denied:
+                    yield event
+                continue
+            if event["event"] == "usage":
+                if not checked:
+                    yield from release()
+                if overview and answered and not denied and evidence.excerpts:
+                    paths = ", ".join(f"`{path}`" for path in list(evidence.excerpts)[:8])
+                    yield {"event": "token", "text": f"\n\n**Local files inspected:** {paths}."}
             yield event
     except (ModelNotFound, RuntimeUnavailable, RuntimeError, ValueError):
-        yield {"event": "token", "text": "The local model couldn’t complete the analysis.\n\n" + evidence.summary()}
+        if opening and not checked:
+            yield from release()
+        yield {"event": "token", "text": ("\n\n" if answered else "")
+               + "The local model couldn’t complete the analysis.\n\n" + evidence.summary()}
         yield {"event": "usage", "prompt_tokens": 0, "completion_tokens": 0}

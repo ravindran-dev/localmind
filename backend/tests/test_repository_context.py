@@ -20,6 +20,10 @@ def checkout(tmp_path):
     return project
 
 
+def system_text(messages):
+    return "\n".join(item["content"] for item in messages if item["role"] == "system")
+
+
 def offline_route(monkeypatch):
     monkeypatch.setattr(router_engine, "resolve_route", lambda *_a, **_k: {
         "selectedModelId": "general", "modelName": "local model",
@@ -33,7 +37,7 @@ def test_named_repo_and_path_correction_ground_the_same_session(tmp_path, monkey
     captured = []
 
     def generate(model, messages, limit, root, *_, **_kwargs):
-        captured.append((root, messages[0]["content"]))
+        captured.append((root, system_text(messages)))
         yield {"event": "token", "text": "Keynix is a keyboard configuration project. See README.md."}
         yield {"event": "usage", "prompt_tokens": 30, "completion_tokens": 12}
 
@@ -76,7 +80,7 @@ def test_parent_path_and_pasted_checkout_preserve_the_request(tmp_path, monkeypa
     captured = []
 
     def generate(model, messages, limit, root, *_, **kwargs):
-        captured.append((root, messages[0]["content"], kwargs["tool_rounds"]))
+        captured.append((root, system_text(messages), kwargs["tool_rounds"]))
         yield {"event": "token", "text": "Keynix is a keyboard configuration project."}
         yield {"event": "usage", "prompt_tokens": 30, "completion_tokens": 12}
 
@@ -158,14 +162,15 @@ def test_chat_recalls_matching_older_turns_only_from_active_conversation(monkeyp
     request = {"prompt": "Remind me about atlas-gateway", "session_id": current}
     answer = client.post("/api/jarvis/chat", json=request).raise_for_status().json()
     assert "matching earlier turns from this local session" in answer["context_used"]
-    context = captured[-1][0]["content"]
+    context = system_text(captured[-1])
     assert "For atlas-gateway use port 9201" in context
     assert "9909" not in context and "Orchard details" not in context
-    assert len(captured[-1]) == 14
+    assert [item["role"] for item in captured[-1]].count("user") == 7
+    assert captured[-1][-2]["role"] == "system" and "port 9201" not in captured[-1][0]["content"]
     current_path = f"/api/jarvis/sessions/{current}"
     fork = client.post(f"{current_path}/fork", json={}).json()["session"]["id"]
     client.post("/api/jarvis/chat", json={**request, "session_id": fork}).raise_for_status()
-    assert "For atlas-gateway use port 9201" in captured[-1][0]["content"]
+    assert "For atlas-gateway use port 9201" in system_text(captured[-1])
     for session in (current, other, fork):
         client.delete(f"/api/jarvis/sessions/{session}")
 
