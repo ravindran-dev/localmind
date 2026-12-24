@@ -486,4 +486,10 @@ def test_voice_styles_shape_audio_and_levels_follow_loudness(tmp_path):
     assert len(shaped) > rate * 1.15 and np.abs(shaped).max() < 32767
     spectrum = np.abs(np.fft.rfft(shaped[rate // 2 + 4000:rate + 2000] / 32768))
     assert abs(np.argmax(spectrum) * rate / (len(spectrum) * 2 - 2) - 200 * jarvis_voice.ULTRON_PITCH) < 6
+    # The effect must not distort: a pure tone stays one, and is no louder.
+    strongest = int(np.argmax(spectrum))
+    voiced = shaped[rate // 2 + 4000:rate + 2000] / 32768
+    clean = np.abs(np.fft.rfft(voiced * np.hanning(len(voiced)))) ** 2
+    assert clean[max(0, strongest - 8):strongest + 9].sum() > 0.998 * clean.sum()
+    assert np.sqrt((voiced ** 2).mean()) < 0.5
     assert jarvis_voice.audio_levels(tmp_path / "missing.wav") == []

@@ -532,24 +532,55 @@ def style_samples(samples, rate: int, style: str):
     if style not in {"jarvis", "ultron"} or not len(samples):
         return samples
     if style == "ultron":
-        # Reading the samples slower lowers the pitch. The speech was
-        # synthesized faster by the same factor, so its pace stays natural.
-        positions = np.arange(0, len(samples) - 1, ULTRON_PITCH)
-        samples = np.interp(positions, np.arange(len(samples)), samples)
-        echoes, drive = ((0.0061, 0.42), (0.0127, 0.28), (0.041, 0.12)), 1.8
-    else:
-        echoes, drive = ((0.0032, 0.16), (0.023, 0.09)), 1.15
-    shaped = np.concatenate((samples, np.zeros(int(rate * 0.06))))
-    dry = shaped.copy()
-    for delay, gain in echoes:
-        offset = int(rate * delay)
-        shaped[offset:] += dry[:-offset] * gain
-    shaped = np.tanh(shaped * drive)
+        return _ultron(samples, rate)
+    shaped = _echoes(samples, rate, ((0.0032, 0.16), (0.023, 0.09)))
+    shaped = np.tanh(shaped * 1.15)
     peak = float(np.abs(shaped).max())
     return shaped * (min(0.92, float(np.abs(samples).max()) * 1.1) / peak) if peak else shaped
 
 
 ULTRON_PITCH = 0.84
+
+
+def _echoes(samples, rate: int, echoes):
+    import numpy as np
+
+    dry = np.concatenate((samples, np.zeros(int(rate * 0.06))))
+    shaped = dry.copy()
+    for delay, gain in echoes:
+        offset = int(rate * delay)
+        shaped[offset:] += dry[:-offset] * gain
+    return shaped
+
+
+def _ultron(samples, rate: int):
+    """A deep, metallic voice that stays as loud as the original and never clips."""
+    import numpy as np
+
+    # Reading the samples slower lowers the pitch. The speech was synthesized
+    # faster by the same factor, so its pace stays natural. Doing it on the
+    # spectrum adds none of the hiss that interpolating between samples does.
+    margin = int(rate * 0.02)
+    padded = np.concatenate((np.zeros(margin), samples, np.zeros(margin)))
+    length = round(len(padded) / ULTRON_PITCH)
+    spectrum = np.fft.rfft(padded)
+    pitch = np.fft.rfftfreq(length, 1 / rate)[:len(spectrum)]
+    # More chest below 180 Hz, less edge above 5 kHz.
+    tone = (1 + 0.35 / (1 + (pitch / 180) ** 2)) / np.sqrt(1 + (pitch / 5000) ** 4)
+    deep = np.fft.irfft(spectrum * tone, length) * (length / len(padded))
+    shaped = _echoes(deep, rate, ((0.0061, 0.20), (0.0127, 0.13), (0.041, 0.06)))
+    loudness = float(np.sqrt((shaped ** 2).mean()))
+    if not loudness:
+        return shaped
+    shaped *= float(np.sqrt((samples ** 2).mean())) / loudness
+    # Only rare peaks reach the bend; all other speech passes unchanged.
+    level, knee = np.abs(shaped), 0.7
+    bent = knee + (0.95 - knee) * np.tanh((level - knee) / (0.95 - knee))
+    shaped = np.where(level > knee, np.sign(shaped) * bent, shaped)
+    fade = np.linspace(0, 1, max(2, int(rate * 0.005)))
+    shaped[:len(fade)] *= fade
+    shaped[-len(fade):] *= fade[::-1]
+    return shaped
 
 
 def style_wav(audio: Path, style: str) -> None:
