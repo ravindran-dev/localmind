@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from backend import imagegen
 from backend.database import get_db_connection, init_db, log_audit_event
 from backend.jarvis import agent as jarvis_agent
+from backend.jarvis import agent_api
 from backend.jarvis import calculator as jarvis_calculator
 from backend.jarvis import history as jarvis_history
 from backend.jarvis import index as jarvis_index
@@ -167,9 +168,9 @@ def get_model(model_id: str):
 
 
 @app.post("/api/models/{model_id}/load")
-def load_model(model_id: str):
+def load_model(model_id: str, warm: bool = False):
     try:
-        return runtime_manager.load_model(model_id)
+        return runtime_manager.load_model(model_id, warm=True) if warm else runtime_manager.load_model(model_id)
     except ModelNotFound as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except RuntimeUnavailable as e:
@@ -573,6 +574,7 @@ class JarvisRequest(BaseModel):
     chat_model: str | None = Field(default=None, min_length=1, max_length=256)
     runtime_options: RuntimeOptions | None = None
     skill_instructions: str | None = Field(default=None, max_length=14000)
+    desktop_conversation: bool = False
 
 
 class JarvisAuditRequest(BaseModel):
@@ -1025,6 +1027,7 @@ def jarvis_agents():
         {"id": "classifier", "name": "Task Classifier", "role": "Routes requests to coding, system, quick task, or general handling using deterministic rules.", "model": "deterministic", "status": "active"},
         {"id": "system_observer", "name": "System Evidence Collector", "role": "Routes host requests to bounded read-only collectors, including Nizho privacy, Pulse health, and deployments.", "model": "local tools", "tool_ids": ["system.inspect"], "status": "active"},
         {"id": "general", "name": "General Reasoning Agent", "role": "Answers general questions and explains collected evidence.", "model": aliases.get("general", {}).get("name"), "tool_ids": ["image.generate"], "model_available": bool(aliases.get("general", {}).get("installed")), "status": "active"},
+        {"id": "task", "name": "Task Agent", "role": "Works through file, app and window tasks step by step, asks before changes, and can undo file changes.", "model": aliases.get("general", {}).get("name"), "tool_ids": [], "model_available": bool(aliases.get("general", {}).get("installed")), "status": "active"},
         {"id": "coding", "name": "Coding Agent", "role": "Inspects the selected project and drafts scripts, applications, and patches.", "model": aliases.get("coding", {}).get("name"), "tool_ids": ["filesystem.list", "filesystem.read", "workspace.search"], "model_available": bool(aliases.get("coding", {}).get("installed")), "status": "active"},
         {"id": "dependency_analysis", "name": "Dependency Analysis Agent", "role": "Uses the local coding model to compare project manifests, installed Arch packages, and available toolchains, then proposes only evidenced missing system dependencies for Archon to resolve.", "model": aliases.get("coding", {}).get("name"), "tool_ids": ["package.install"], "model_available": bool(aliases.get("coding", {}).get("installed")), "status": "active"},
         {"id": "package_manager", "name": "Archon Package Manager", "role": "Resolves one or more official or AUR packages and installs only after fresh user approval through the OS PolicyKit agent.", "model": "Archon CLI", "tool_ids": ["package.install"], "model_available": jarvis_packages.available(), "status": "active"},
@@ -1453,6 +1456,13 @@ def jarvis_chat(req: JarvisRequest, request: Request):
         "For implementation, reuse the "
         "project stack or justify the smallest suitable stack, and include how to run and validate it."
     )
+    if req.desktop_conversation:
+        system_prompt += (
+            " This is a conversation in the Dmon desktop. Sound like a friendly person speaking aloud. "
+            "For everyday questions, answer directly in one or two short sentences with natural contractions. "
+            "Skip the preamble, headings, and generic offers to help. Ask one focused follow-up only when needed. "
+            "Give more detail when the user asks for it or the task needs it."
+        )
     if history:
         system_prompt += (
             " Prior turns below are the saved conversation. Use them to resolve references and user choices. "
@@ -1688,6 +1698,15 @@ def jarvis_chat(req: JarvisRequest, request: Request):
             "reasoningScale": result.get("reasoningScale"),
             "context_used": context_sources,
             "usage": usage}
+
+
+
+app.include_router(agent_api.create_router(
+    ensure_session=_ensure_jarvis_session,
+    session_messages=_session_messages,
+    save_turn=_save_jarvis_turn,
+    streaming_response=JarvisStreamingResponse,
+))
 
 
 if __name__ == "__main__":

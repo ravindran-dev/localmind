@@ -52,6 +52,7 @@ COMMANDS = (
     PaletteItem("/command", "Propose an administrator command for review", "insert"),
     PaletteItem("/context", "Show the current conversation context"),
     PaletteItem("/copy", "Choose what to copy", "group", keywords="clipboard"),
+    PaletteItem("/do", "Give JARVIS a file, app or window task", "insert", keywords="agent autopilot organize"),
     PaletteItem("/doctor", "Check the local API and Ollama"),
     PaletteItem("/draw", "Generate a local image from a description", "insert"),
     PaletteItem("/effort", "Choose reasoning effort", "group"),
@@ -66,6 +67,7 @@ COMMANDS = (
     PaletteItem("/plan", "Draft a plan for a task", "insert"),
     PaletteItem("/remember", "Save a local note", "insert"),
     PaletteItem("/review", "Review a project or change", "insert"),
+    PaletteItem("/routine", "List, save or replay a repeated task", "insert", keywords="repeat automate macro"),
     PaletteItem("/run", "Review an administrator command", "insert"),
     PaletteItem("/run-user", "Review a command as your user", "insert"),
     PaletteItem("/runtime", "Adjust Ollama context and GPU offload", "group"),
@@ -78,6 +80,7 @@ COMMANDS = (
     PaletteItem("/stats", "Compare saved model token usage and latency", keywords="performance metrics telemetry"),
     PaletteItem("/test", "Choose a test runner for review", "group"),
     PaletteItem("/tools", "Show the tool catalog"),
+    PaletteItem("/undo", "Reverse the last task's file changes"),
     PaletteItem("/usage", "Show measured token counts"),
     PaletteItem("/voice", "Choose voice controls", "group"),
 )
@@ -117,9 +120,9 @@ OPTIONS = {
     ),
     "voice": (
         PaletteItem("/voice", "Show microphone and playback status", label="Voice status"),
-        PaletteItem("/voice on", "Read replies aloud automatically"),
-        PaletteItem("/voice off", "Stop automatic speech"),
-        PaletteItem("/listen", "Start or stop dictation"),
+        PaletteItem("/voice on", "Talk with Jarvis whenever it opens"),
+        PaletteItem("/voice off", "Keep the microphone and speech off"),
+        PaletteItem("/listen", "Dictate a draft"),
         PaletteItem("/speak", "Speak the latest reply"),
     ),
     "calculator": (

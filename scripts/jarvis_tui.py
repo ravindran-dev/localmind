@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import textwrap
 import time
 import uuid
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -53,9 +55,10 @@ from prompt_toolkit.utils import get_cwidth
 
 from backend.dmon_theme import read_appearance
 from backend.jarvis import calculator as local_calculator
+from backend.jarvis.agent_intent import wants_agent
 from backend.jarvis.image_prompt import requested_prompt
 from backend.jarvis.paths import standalone_path
-from scripts import jarvis_palette, jarvis_voice, jarvis_workflows
+from scripts import jarvis_agent, jarvis_palette, jarvis_voice, jarvis_workflows
 from scripts.jarvis_palette import EFFORT_LEVELS, MODES, PaletteItem
 
 if TYPE_CHECKING:
@@ -332,6 +335,9 @@ class JarvisTUI:
     }
 
     def __init__(self, cli: Any, *, fresh: bool = False, voice: bool = False) -> None:
+        self.talk_process: asyncio.subprocess.Process | None = None
+        self.talk_task: asyncio.Task | None = None
+        self.talk_phase = ""
         self.cli = cli
         self.fresh = fresh
         self.session = str(uuid.uuid4())
@@ -365,6 +371,7 @@ class JarvisTUI:
         self.pending_launch: list[str] | None = None
         self.pending_admin: list[str] | None = None
         self.pending_user_command: list[str] | None = None
+        self.pending_approval: str | None = None
         self.last_admin_result = ""
         self.last_usage = ""
         self.usage_by_model: dict[str, Counter[str]] = {}
@@ -496,6 +503,8 @@ class JarvisTUI:
                 self._cancel_voice()
             elif self._cancel_voice():
                 return
+            elif self.talk_phase in {"thinking", "speaking", "held"}:
+                self._send_talk({"interrupt": True})
             elif self._selection_start is not None:
                 self._clear_selection()
                 self.app.invalidate()
@@ -538,7 +547,12 @@ class JarvisTUI:
 
         @keys.add("f7", eager=True)
         def microphone(event) -> None:
-            self._toggle_listen()
+            if self.voice_enabled or self.voice_stop is not None:
+                self._toggle_listen()
+            elif self.talk_task:
+                self._stop_talk()
+            else:
+                self._start_talk()
 
         def scroll_transcript(rows: int) -> None:
             info = self.transcript.render_info
@@ -939,10 +953,15 @@ class JarvisTUI:
             hint = "Voice draft · Enter send · Ctrl+C clear"
         elif self.speech_task is not None and not self.speech_task.done():
             hint = "Speaking · Esc stop"
+        elif self.talk_phase:
+            hint = {"starting": "Starting the microphone…", "speaking": "Speaking · Just talk over it · Esc stop",
+                    "thinking": "Thinking · Keep talking or Esc stop", "held": "Paused · Say “go on”",
+                    "asleep": "Say “Jarvis” to talk", "group": "Group · Say “Jarvis” to ask"}.get(
+                        self.talk_phase, "Listening · Just talk") + " · F7 mic off"
         else:
             hint = "Enter send · Shift+Enter newline"
             if cols >= 70:
-                hint += " · F7 mic" if self.voice_enabled else " · / commands"
+                hint += " · F7 talk"
         return FormattedText([("class:composer.hint", hint)])
 
     def _show_large_logo(self) -> bool:
@@ -1483,7 +1502,11 @@ class JarvisTUI:
             "- `/nizho privacy` and `/nizho pulse` show live status on Nizho OS.\n"
             "- `/nizho audit` verifies the Nizho agent’s local audit chain.\n"
             "- `/archon status`, `/archon search QUERY`, and `/archon plan PACKAGE` inspect package support.\n"
-            "- **F7** starts or stops voice input. `/voice on` speaks replies and `/speak` reads the latest reply aloud.\n"
+            "- Jarvis talks and listens as soon as it opens, so just speak. **F7** turns the microphone off or on. `/voice off` keeps it quiet every time.\n"
+            "### Tasks\n"
+            "- `/do TASK` works on files, apps and windows step by step. Requests such as **open firefox** or **sort my downloads folder** start it too.\n"
+            "- Answer **yes**, **all** or **no** when it asks. `/undo` reverses the last task’s file changes.\n"
+            "- `/routine save NAME` keeps the last task. `/routine run NAME` replays it without the model.\n"
             "### Local actions\n"
             "- **F3** or `/image` attaches the clipboard image. `/image PATH` attaches a file. `/images clear` clears attachments.\n"
             "- `/draw DESCRIPTION` generates an image locally and returns its file.\n"
@@ -1649,8 +1672,133 @@ class JarvisTUI:
 
         self.app.create_background_task(fork())
 
+    @property
+    def session(self) -> str:
+        return self._session
+
+    @session.setter
+    def session(self, value: str) -> None:
+        self._session = value
+        # Speech and typing share one conversation.
+        self._send_talk({"session": value})
+
+    def _send_talk(self, message: dict[str, Any]) -> bool:
+        process = self.talk_process
+        if process is None or process.returncode is not None:
+            return False
+        try:
+            process.stdin.write(json.dumps(message).encode() + b"\n")
+        except (OSError, RuntimeError):
+            return False
+        return True
+
+    def _talk_off_file(self) -> Path:
+        return self.cli.STATE / "talk-off"
+
+    def _start_talk(self, *, greet: bool = False) -> None:
+        """Open the microphone and hold a live conversation in this session."""
+        if self.talk_task:
+            return
+        missing = [name for name, ready in jarvis_voice.readiness().items()
+                   if not ready and name in {"microphone", "transcription", "playback", "speech"}]
+        if missing:
+            self._append("error", f"I can’t talk yet. Missing: {', '.join(missing)}. Run `@jarvis voice setup`.")
+            return
+        self.talk_phase = "starting"
+        self.talk_task = self.app.create_background_task(self._talk(greet))
+        self.app.invalidate()
+
+    def _stop_talk(self) -> None:
+        if self.talk_task:
+            self.talk_task.cancel()
+
+    async def _talk(self, greet: bool) -> None:
+        process, answer = None, None
+
+        def note(role: str, text: str) -> None:
+            position = self.messages.index(answer) if answer in self.messages else len(self.messages)
+            self.messages.insert(position, {"role": role, "text": text})
+            self._keep_transcript_bottom()
+
+        try:
+            process = self.talk_process = await asyncio.create_subprocess_exec(
+                sys.executable, str(Path(self.cli.__file__).resolve()), "--no-start", "talk", "--stream-json", "--stay",
+                *(["--greet"] if greet else []), "--session", self.session, "--model", self.model_override or "general",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                cwd=self.workspace, start_new_session=True, limit=2**20,
+            )
+            async for line in process.stdout:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                kind = event.get("event")
+                if kind == "turn":
+                    self._append("user", event["text"])
+                    answer = {"role": "assistant", "text": "", "model": self.model}
+                    self.messages.append(answer)
+                elif kind == "token" and answer is not None:
+                    answer["text"] += event["text"]
+                    self._keep_transcript_bottom()
+                elif kind == "reply":
+                    if answer is None or answer["text"]:
+                        answer = None if answer else self._append("assistant", event["text"], model="LocalMind")
+                    else:
+                        answer["text"], answer = event["text"], None
+                elif kind == "model" and event.get("name"):
+                    self.model = event["name"]
+                    if answer:
+                        answer["model"] = self.model
+                elif kind in {"tool", "steered"}:
+                    self.pending_approval = None
+                    note("tool", f"{jarvis_agent.MARKS.get(event.get('status'), '·')} {event.get('detail') or event.get('text')}")
+                elif kind == "approval":
+                    self.pending_approval = event["id"]
+                    detail = f"\n{event['detail']}" if event.get("detail") else ""
+                    choices = "**Yes / All like this / No**" if event.get("undoable") else "**Yes / No**"
+                    note("tool", f"{event['summary']}?{detail}\nType {choices}")
+                elif kind in {"turn_error", "error"}:
+                    self._append("error", event["text"])
+                    answer = None
+                elif kind in {"listening", "hearing", "thinking", "speaking", "held", "asleep"}:
+                    self.talk_phase = "group" if event.get("group") else kind
+                    if kind == "listening":
+                        self.pending_approval = None
+                        if self.messages:
+                            self.has_saved_history = True
+                            self.cli.set_session(self.session)
+                        # An interrupted turn may leave no text at all.
+                        self.messages[:] = [item for item in self.messages if item is not answer or item["text"]]
+                self.app.invalidate()
+        except OSError as error:
+            self._append("error", f"I couldn’t start talking. {error}")
+        finally:
+            if process and process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), 3)
+                except (TimeoutError, asyncio.CancelledError):
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+            self.talk_process = self.talk_task = None
+            self.talk_phase = ""
+            self.app.invalidate()
+
     def _voice_command(self, option: str) -> None:
         checks = jarvis_voice.readiness()
+        if option in {"on", "off"}:
+            with suppress(OSError):
+                if option == "off":
+                    self.cli.STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    self._talk_off_file().touch()
+                else:
+                    self._talk_off_file().unlink(missing_ok=True)
+        if option == "on" and all(checks[name] for name in ("microphone", "transcription", "playback", "speech")):
+            self.voice_enabled = False
+            self._start_talk(greet=True)
+            self._append("tool", "Live conversation **on**. Just talk. `/voice off` keeps Jarvis quiet, now and next time.")
+            return
         if option == "on":
             if not (checks["playback"] and checks["speech"]):
                 self._append("error", "Voice playback needs PipeWire and the local Piper voice. Run `@jarvis voice setup` for the voice model.")
@@ -1659,14 +1807,15 @@ class JarvisTUI:
         elif option == "off":
             self.voice_enabled = False
             self._cancel_voice()
+            self._stop_talk()
         elif option:
             self._append("error", "Use `/voice`, `/voice on`, or `/voice off`.")
             return
-        status = "on" if self.voice_enabled else "off"
+        status = "on" if self.voice_enabled or self.talk_task and option != "off" else "off"
         mic = "ready" if checks["microphone"] and checks["transcription"] else "setup needed"
         speech = "ready" if checks["playback"] and checks["speech"] else "setup needed"
         self._append("tool", f"Spoken replies **{status}** · Dictation {mic} · Playback {speech}\n"
-                     "Use **F7** or `/listen` to record and `/speak` to hear the latest reply.")
+                     "Press **F7** to start or stop talking. `/listen` dictates a draft and `/speak` reads the latest reply.")
 
     def _cancel_voice(self) -> bool:
         for task in (self.voice_task, self.speech_task):
@@ -1681,6 +1830,8 @@ class JarvisTUI:
             return
         if self.busy or self.voice_task is not None:
             return
+        # Dictation needs the microphone to itself.
+        self._stop_talk()
         if self._has_pending_action():
             self.status = "Finish the pending approval before recording"
             self.app.invalidate()
@@ -1738,6 +1889,8 @@ class JarvisTUI:
     def _speak(self, text: str) -> None:
         if not text:
             self._append("tool", "There’s no reply to read aloud.")
+            return
+        if self._send_talk({"say": text}):
             return
         self._play_speech(lambda: jarvis_voice.speak(text))
 
@@ -2095,6 +2248,9 @@ class JarvisTUI:
         if self.voice_stop is not None:
             self.voice_stop.set()
             return
+        if self.pending_approval:
+            self._answer_approval()
+            return
         if self.busy:
             self.status = "Working · Esc stops the reply" if self.chat_task else "Working"
             self.app.invalidate()
@@ -2297,6 +2453,10 @@ class JarvisTUI:
             action = ((lambda: self.cli.install_with_archon(package, session_id=self.session)) if package
                       else (lambda: self.cli.install_dependencies_with_agent(text[9:].strip(), session_id=self.session)))
             self._run(action, "Archon install", text)
+        elif text.startswith("/do "):
+            self._start_task(text, jarvis_agent.AGENT, {"goal": text[4:].strip()})
+        elif text == "/undo" or text == "/routine" or text.startswith("/routine "):
+            self._routine_command(text)
         elif text.startswith("/plan "):
             self._ask(text[6:].strip(), "plan")
         elif text.startswith("/review "):
@@ -2322,10 +2482,166 @@ class JarvisTUI:
                     self._run(lambda: self.cli.create_script(text), "Script agent", text)
                 elif self.cli.is_system_action_request(text):
                     self._request_admin(text)
+                elif self.mode == "ask" and self._send_talk({"steer": text}):
+                    # While talking, typed words join the same conversation.
+                    pass
+                elif self.mode == "ask" and wants_agent(text):
+                    self._start_task(text, jarvis_agent.AGENT, {"goal": text})
                 elif self.mode == "build":
                     self._run(lambda: self.cli.create_project(text), "Build", text)
                 else:
                     self._ask(text, {"ask": "chat", "plan": "plan", "review": "review"}.get(self.mode, "chat"))
+
+    def _start_task(self, prompt: str, path: str, payload: dict[str, Any]) -> None:
+        """Run a task-agent request in the transcript, with inline approvals."""
+        self._cancel_voice()
+        self._clear_selection()
+        self._follow_transcript = True
+        self._append("user", prompt)
+        answer = {"role": "assistant", "text": "", "model": self.model, "activity": "I’m looking at what this needs."}
+        self.messages.append(answer)
+        self._keep_transcript_bottom()
+        self.busy = True
+        self.status = "Starting the task"
+        self.app.invalidate()
+        self.chat_task = self.app.create_background_task(self._stream_task(path, payload, answer))
+
+    def _answer_approval(self) -> None:
+        text = self.buffer.text.strip().lower().rstrip(".!?")
+        decision = {"y": "yes", "yes": "yes", "a": "all", "all": "all", "n": "no", "no": "no"}.get(text)
+        # A dictated "yes" may be a mishearing, so approval has to be typed.
+        if decision is None or self.voice_draft:
+            self.status = "Type yes, all or no · Esc stops the task"
+            self.app.invalidate()
+            return
+        approval, self.pending_approval = self.pending_approval, None
+        self.buffer.reset()
+        self._composer_changed(self.buffer)
+        self.status = "Working"
+        self.app.invalidate()
+        if self.chat_task is None and self._send_talk({"id": approval, "decision": decision}):
+            self.status = "Ready"
+            return
+
+        async def send() -> None:
+            try:
+                await asyncio.to_thread(self.cli.request, f"{jarvis_agent.AGENT}/approvals/{approval}", {"decision": decision})
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._append("error", f"I couldn’t send that answer, so nothing was approved. {exc}")
+                self.app.invalidate()
+
+        self.app.create_background_task(send())
+
+    def _routine_command(self, text: str) -> None:
+        _, _, rest = text.partition(" ")
+        action, _, name = rest.strip().partition(" ")
+        name = name.strip()
+        if action == "run" and name:
+            self._start_task(text, jarvis_agent.routine_path(name) + "/run", {})
+            return
+
+        async def invoke() -> None:
+            try:
+                if text == "/undo":
+                    reply = jarvis_agent.describe_undo(
+                        await asyncio.to_thread(self.cli.request, f"{jarvis_agent.AGENT}/undo", {}))
+                elif action in {"", "list"}:
+                    reply = jarvis_agent.describe_routines(
+                        await asyncio.to_thread(self.cli.request, f"{jarvis_agent.AGENT}/routines"))
+                elif action == "save" and name:
+                    saved = await asyncio.to_thread(self.cli.request, f"{jarvis_agent.AGENT}/routines", {"name": name})
+                    reply = f"Saved **{saved['name']}**. Replay it with `/routine run {saved['name']}`."
+                elif action == "delete" and name:
+                    await asyncio.to_thread(self.cli.request, jarvis_agent.routine_path(name), method="DELETE")
+                    reply = f"Deleted **{name}**."
+                else:
+                    raise ValueError("Use `/routine`, `/routine save NAME`, `/routine run NAME`, or `/routine delete NAME`.")
+                self._append("assistant", reply, model="LocalMind")
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._append("error", self.cli.display_error(exc))
+            self.app.invalidate()
+
+        self._append("user", text)
+        self.app.create_background_task(invoke())
+
+    async def _stream_task(self, path: str, body: dict[str, Any], answer: dict[str, str]) -> None:
+        import httpx
+
+        started, event, done = time.monotonic(), "", False
+        payload = {"session_id": self.session, "workspace_path": self.workspace, **body}
+        if "goal" in body:
+            if self.model_override:
+                payload["chat_model"] = self.model_override
+            if self.runtime_options:
+                payload["runtime_options"] = self.runtime_options.copy()
+
+        def note(role: str, text: str) -> None:
+            self.messages.insert(self.messages.index(answer), {"role": role, "text": text})
+            self._keep_transcript_bottom()
+
+        try:
+            async with (
+                httpx.AsyncClient(base_url=self.cli.API, timeout=600, trust_env=False) as client,
+                client.stream("POST", path, json=payload) as response,
+            ):
+                if response.is_error:
+                    await response.aread()
+                    self._http_error(response)
+                async for line in response.aiter_lines():
+                    if line.startswith("event: "):
+                        event = line[7:]
+                        continue
+                    if not line.startswith("data: "):
+                        continue
+                    value = json.loads(line[6:])
+                    if event == "meta":
+                        self.session = value["session_id"]
+                        self.model = answer["model"] = value["model"]
+                        self.agent = value["agent"]
+                    elif event == "agent":
+                        self.status = answer["activity"] = value["detail"]
+                    elif event == "tool":
+                        # An unanswered question that timed out is no longer open.
+                        self.pending_approval = None
+                        note("tool", f"{jarvis_agent.MARKS.get(value['status'], '·')} {value['detail']}")
+                    elif event == "approval":
+                        self.pending_approval = value["id"]
+                        detail = value["detail"]
+                        if detail:
+                            fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", detail)), default=0))
+                            detail = f"\n{fence}text\n{detail}\n{fence}"
+                        choices = "**Yes / All like this / No**" if value["undoable"] else "**Yes / No**"
+                        note("tool", f"{value['summary']}?{detail}\n{choices}")
+                        self.status = answer["activity"] = "Waiting for your answer"
+                    elif event == "token":
+                        answer.pop("activity", None)
+                        answer["text"] += value["text"]
+                        self._keep_transcript_bottom()
+                    elif event == "error":
+                        raise RuntimeError(value["error"])
+                    elif event == "done":
+                        done = True
+                        answer["elapsed"] = f"{time.monotonic() - started:.1f}s"
+                        self.has_saved_history = True
+                        self.cli.set_session(self.session)
+                        self._record_usage(self.model, value["usage"])
+                    self.app.invalidate()
+            if not done:
+                raise RuntimeError("The task ended before JARVIS reported completion.")
+            if self.voice_enabled and answer["text"]:
+                self._speak(answer["text"].partition("\n\n**What ran**")[0])
+        except asyncio.CancelledError:
+            answer["text"] += "Stopped. Changes that already ran are kept; `/undo` reverses file changes."
+        except Exception as exc:
+            answer.update(role="error", text=str(exc) or exc.__class__.__name__)
+        finally:
+            answer.pop("activity", None)
+            self.pending_approval = None
+            self.busy = False
+            self.chat_task = None
+            self.status = "Ready"
+            self._keep_transcript_bottom()
+            self.app.invalidate()
 
     def _ask(self, prompt: str, mode: str, *, skill: str | None = None) -> None:
         self._cancel_voice()
@@ -2810,7 +3126,7 @@ class JarvisTUI:
             self.status = "Clipboard tool unavailable (install wl-clipboard or xclip)"
         self.app.invalidate()
 
-    def run(self, *, prepare=None) -> None:
+    def run(self, *, prepare=None, talk: bool = False) -> None:
         async def initialize() -> None:
             if prepare is not None:
                 try:
@@ -2825,6 +3141,8 @@ class JarvisTUI:
             if not self.fresh:
                 self._history_action("startup")
             self.app.create_background_task(self._load_details())
+            if talk and not self._talk_off_file().exists():
+                self._start_talk(greet=True)
             self.app.invalidate()
 
         def start() -> None:

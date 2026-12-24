@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 from backend.jarvis import tools as jarvis_tools
@@ -14,7 +14,7 @@ _TOOL_NAMES = {"filesystem.list", "filesystem.read"}
 _JSON_FENCE = re.compile(r"```(?:json)?\s*\n([\s\S]*?)\n```", re.I)
 
 
-def _extract_text_tool_calls(raw_text: str) -> list[dict[str, Any]]:
+def _extract_text_tool_calls(raw_text: str, names: Collection[str] = _TOOL_NAMES) -> list[dict[str, Any]]:
     """Parse tool calls when a small local model emits JSON in content instead of tool_calls."""
     fenced = _JSON_FENCE.fullmatch(raw_text.strip())
     candidates = [fenced[1] if fenced else raw_text.strip()]
@@ -33,7 +33,7 @@ def _extract_text_tool_calls(raw_text: str) -> list[dict[str, Any]]:
                 continue
             name = item.get("name")
             arguments = item.get("arguments")
-            if name in _TOOL_NAMES and isinstance(arguments, dict):
+            if name in names and isinstance(arguments, dict):
                 calls.append({"function": {"name": name, "arguments": arguments}})
     return calls
 

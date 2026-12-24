@@ -297,7 +297,7 @@ class ModelRuntimeManager:
             )
         return model
 
-    def load_model(self, model_id: str) -> dict[str, Any]:
+    def load_model(self, model_id: str, *, warm: bool = False) -> dict[str, Any]:
         tag, _, profile = self._resolve(model_id)
         if profile and profile.get("type") == "embedding":
             self.embed(model_id, ["LocalMind model readiness check"])
@@ -309,7 +309,9 @@ class ModelRuntimeManager:
                     "model": tag,
                     "prompt": "",
                     "stream": False,
-                    "keep_alive": self.config.get("execution", {}).get("model_keep_alive", "5m"),
+                    # The desktop may close while Ollama is still loading.
+                    # Expire speculative loads quickly if no reply uses them.
+                    "keep_alive": "30s" if warm else self.config.get("execution", {}).get("model_keep_alive", "5m"),
                     "options": {
                         "num_ctx": self.config.get("execution", {}).get(
                             "initial_context_length", 4096

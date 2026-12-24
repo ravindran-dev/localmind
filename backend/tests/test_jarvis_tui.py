@@ -846,3 +846,48 @@ def test_conversational_requests_do_not_route_to_administrator_commands():
     assert not jarvis_cli.is_install_request("Add a sentence about the risk")
     assert jarvis_cli.is_install_request("Set up the system packages")
     assert jarvis_cli.is_system_action_request("Restart the Ollama service")
+
+
+@pytest.mark.asyncio
+async def test_opening_the_app_starts_a_live_conversation(tmp_path, monkeypatch):
+    program = tmp_path / "talk.py"
+    program.write_text('''
+import json, sys
+def emit(event, **fields): print(json.dumps({"event": event, **fields}), flush=True)
+emit("args", args=sys.argv[1:]); emit("listening", group=False)
+emit("turn", id=1, text="Hi there"); emit("token", text="Hello."); emit("reply", text="Hello.")
+emit("turn", id=2, text="Sort it"); emit("approval", id="a1", summary="Move 3 files", detail="", undoable=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    emit("steered", detail=json.dumps(message))
+''')
+    fake = SimpleNamespace(**{name: getattr(jarvis_cli, name) for name in dir(jarvis_cli) if not name.startswith("__")})
+    fake.__file__, fake.STATE, fake.set_session = str(program), tmp_path, lambda _: None
+    monkeypatch.setattr(jarvis_voice, "readiness", lambda: dict.fromkeys(
+        ("microphone", "transcription", "playback", "speech"), True))
+
+    async def until(check):
+        async with asyncio.timeout(5):
+            while not check():
+                await asyncio.sleep(0.01)
+
+    def shown(text):
+        return any(text in item["text"] for item in tui.messages)
+
+    with create_pipe_input() as keys, create_app_session(input=keys, output=DummyOutput()):
+        tui = JarvisTUI(fake)
+        tui._start_talk(greet=True)
+        await until(lambda: tui.pending_approval == "a1")
+        assert [(item["role"], item["text"]) for item in tui.messages[:3]] == [
+            ("user", "Hi there"), ("assistant", "Hello."), ("user", "Sort it")]
+        tui.buffer.text = "yes"
+        tui._submit()
+        await until(lambda: shown('"decision": "yes"'))
+        tui.buffer.text = "tell me a joke"
+        tui._submit()
+        await until(lambda: shown('"steer": "tell me a joke"'))
+        assert tui.chat_task is None
+        process = tui.talk_process
+        tui._voice_command("off")
+        await until(lambda: tui.talk_task is None)
+        assert process.returncode is not None and tui.talk_phase == "" and tui._talk_off_file().exists()

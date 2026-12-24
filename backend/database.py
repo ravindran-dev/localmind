@@ -178,6 +178,25 @@ def init_db():
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS jarvis_index_workspace_idx ON jarvis_index_chunks(workspace_id)")
 
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS jarvis_agent_tasks (
+        id TEXT PRIMARY KEY,
+        goal TEXT NOT NULL,
+        status TEXT NOT NULL,
+        steps_json TEXT NOT NULL,
+        undo_json TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS jarvis_routines (
+        name TEXT PRIMARY KEY,
+        goal TEXT NOT NULL,
+        steps_json TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """)
+
     # Preserve resumable LangGraph state across backend restarts while remaining
     # compatible with databases created before checkpoint persistence existed.
     execution_columns = {row[1] for row in cursor.execute("PRAGMA table_info(execution_runs)")}

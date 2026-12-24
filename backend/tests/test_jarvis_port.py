@@ -1,5 +1,6 @@
 import json
 from array import array
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -25,6 +26,34 @@ def test_runtime_overrides_apply_to_ollama_without_altering_defaults():
     assert "num_gpu" not in defaults["options"]
     with pytest.raises(ValidationError):
         RuntimeOptions(num_ctx=100000, num_gpu=True)
+
+
+def test_desktop_preparation_only_warms_an_unloaded_model(monkeypatch, capsys):
+    monkeypatch.setattr(jarvis_cli, "ensure_backend", lambda *, on_start: on_start(1234))
+    fast = {"name": "qwen3.5:2b", "roleAlias": "fast", "status": "unloaded"}
+    request = Mock(return_value=[fast, {"name": "qwen3.5:4b", "status": "loaded"}])
+    monkeypatch.setattr(jarvis_cli, "request", request)
+    assert jarvis_cli.prepare_desktop() == 0
+    request.assert_called_once_with("/api/models", timeout=3)
+
+    request.reset_mock()
+    request.return_value = [fast]
+    assert jarvis_cli.prepare_desktop() == 0
+    request.assert_called_with("/api/models/fast/load?warm=true", {}, timeout=300)
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert events[-1] == {"event": "model", "name": "qwen3.5:2b"}
+
+
+def test_warming_model_uses_chat_context_and_a_short_lease(monkeypatch):
+    manager = ModelRuntimeManager()
+    monkeypatch.setattr(manager, "_resolve", lambda _: ("qwen3.5:2b", "fast", {"type": "chat"}))
+    monkeypatch.setattr(manager, "get_model", lambda _: {})
+    request = Mock()
+    monkeypatch.setattr(manager, "_request", request)
+    manager.load_model("fast", warm=True)
+    payload = request.call_args.kwargs["json"]
+    assert payload["options"]["num_ctx"] == manager._context_length()
+    assert payload["keep_alive"] == "30s"
 
 
 def test_voice_detects_pause_and_streams_prose_without_fenced_code():
